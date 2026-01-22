@@ -4,7 +4,7 @@
 _pkgname="calamares"
 pkgname="$_pkgname"
 pkgver=3.4.2
-pkgrel=2
+pkgrel=5
 pkgdesc="Distribution-independent installer framework"
 url="https://codeberg.org/Calamares/calamares"
 license=("GPL-3.0-or-later")
@@ -27,8 +27,15 @@ makedepends=(
 
 _pkgsrc="$_pkgname"
 _pkgext="tar.gz"
-source=("calamares.zip")
-sha256sums=('57b3b36d8cf67393ee8e81871106b2f4a5925c120173f92c6d77c8f6003f79d5')
+source=("calamares.zip"
+"calamares_polkit"
+"49-nopasswd-calamares.rules"
+"calamares.desktop")
+
+sha256sums=('d3c0e93e4103f602598eba446a1712f373c4feb83950aee4a283e7395232dc21'
+            'b7f932912d33cfa188c0d06a25fb144ae6e0c69636ce90ed0a04ed2df0ae6ef3'
+            '56d85ff6bf860b9559b8c9f997ad9b1002f3fccc782073760eca505e3bddd176'
+            'c9f38c31882f506306a771028ee70b5cc5b8c81eca3e252502151055a43a5e6c')
 
 build() {
   local _skip_modules=(

@@ -1438,15 +1438,14 @@ ChoicePage::setupActions()
 
     // Show erase button if:
     // 1. No partitions are mounted AND not an inactive RAID, OR
-    // 2. The device contains LVM PVs and no "normal" partitions (mostly LVM setup)
-    bool showEraseButton = ( !atLeastOneIsMounted && !isInactiveRAID ) 
-                           || ( containsLvmPv && !containsNonLvmPartitions );
+    // 2. The device contains LVM PVs (LVM setup needs special handling)
+    bool showEraseButton = ( !atLeastOneIsMounted && !isInactiveRAID ) || containsLvmPv;
     
     if ( showEraseButton )
     {
-        if ( containsLvmPv && !containsNonLvmPartitions )
+        if ( containsLvmPv )
         {
-            cDebug() << Logger::SubEntry << "Enabling erase button for LVM PV device (despite mounted partitions)";
+            cDebug() << Logger::SubEntry << "Enabling erase button for device containing LVM physical volume(s)";
         }
         m_eraseButton->show();
     }

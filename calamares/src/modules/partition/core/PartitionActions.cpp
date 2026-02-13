@@ -18,6 +18,7 @@
 
 #include "GlobalStorage.h"
 #include "JobQueue.h"
+#include "partition/PartitionIterator.h"
 #include "utils/Logger.h"
 #include "utils/NamedEnum.h"
 #include "utils/System.h"
@@ -25,10 +26,240 @@
 
 #include <kpmcore/core/device.h>
 #include <kpmcore/core/partition.h>
+#include <kpmcore/fs/lvm2_pv.h>
+#include <kpmcore/fs/luks.h>
 
 #include <QDir>
+#include <QProcess>
 
 using namespace Calamares::Units;
+using Calamares::Partition::PartitionIterator;
+
+/** @brief Check if LVM2 tools are available on the system
+ */
+static bool
+lvmToolsAvailable()
+{
+    QProcess process;
+    process.start( "lvm", { "version" } );
+    process.waitForFinished( 2000 );
+    return process.exitCode() == 0;
+}
+
+/** @brief Get the Volume Group name associated with a Physical Volume
+ *
+ * @param pvPath The path to the physical volume (e.g., /dev/sda1)
+ * @return The VG name, or empty string if not part of a VG
+ */
+static QString
+getVolumeGroupForPV( const QString& pvPath )
+{
+    QProcess process;
+    // pvdisplay -C --noheadings -o vg_name <pvPath>
+    process.start( "pvdisplay", { "-C", "--noheadings", "-o", "vg_name", pvPath } );
+    process.waitForFinished( 5000 );
+    
+    if ( process.exitCode() == 0 )
+    {
+        QString vgName = QString::fromLocal8Bit( process.readAllStandardOutput() ).trimmed();
+        // If vg_name is empty or "", the PV is not in a VG
+        if ( !vgName.isEmpty() && vgName != "vg0" )
+        {
+            return vgName;
+        }
+    }
+    return QString();
+}
+
+/** @brief Check if a partition is an encrypted LUKS device containing LVM PV
+ *
+ * @param partition The partition to check
+ * @return The underlying LUKS device path if it's LUKS+LVM, or empty string
+ */
+static QString
+getLuksLvmDevice( Partition* partition )
+{
+    if ( partition->fileSystem().type() == FileSystem::Type::Luks 
+         || partition->fileSystem().type() == FileSystem::Type::Luks2 )
+    {
+        const FS::luks* luksFs = static_cast< const FS::luks* >( &partition->fileSystem() );
+        if ( luksFs && luksFs->innerFS() 
+             && luksFs->innerFS()->type() == FileSystem::Type::Lvm2_PV )
+        {
+            // Return the mapper device path if available
+            if ( luksFs->isCryptOpen() && !luksFs->mapperName().isEmpty() )
+            {
+                return luksFs->mapperName();
+            }
+            // Otherwise return the partition path
+            return partition->partitionPath();
+        }
+    }
+    return QString();
+}
+
+/** @brief Clear LVM Physical Volumes and Volume Groups on a device
+ *
+ * This function is called before creating a new partition table to ensure
+ * that any existing LVM setup is properly cleaned up. It:
+ * 1. Deactivates volume groups (vgchange -an)
+ * 2. Removes volume groups (vgremove -y)
+ * 3. Removes physical volume labels (pvremove -y)
+ *
+ * @param dev The device to clean
+ */
+static void
+clearLvmOnDevice( Device* dev )
+{
+    if ( !lvmToolsAvailable() )
+    {
+        cDebug() << "LVM tools not available, skipping LVM cleanup";
+        return;
+    }
+
+    cDebug() << "Checking for LVM physical volumes on" << dev->deviceNode();
+    
+    QSet< QString > processedVGs;
+    
+    // Iterate through all partitions on the device
+    for ( auto it = PartitionIterator::begin( dev ); it != PartitionIterator::end( dev ); ++it )
+    {
+        Partition* partition = *it;
+        if ( !partition )
+        {
+            continue;
+        }
+
+        QString pvPath = partition->partitionPath();
+        if ( pvPath.isEmpty() )
+        {
+            continue;
+        }
+
+        bool isLvmPv = false;
+        
+        // Check if it's a direct LVM PV
+        if ( partition->fileSystem().type() == FileSystem::Type::Lvm2_PV )
+        {
+            isLvmPv = true;
+            cDebug() << Logger::SubEntry << "Found LVM physical volume:" << pvPath;
+        }
+        // Check if it's LUKS-encrypted LVM PV
+        else if ( partition->fileSystem().type() == FileSystem::Type::Luks
+                  || partition->fileSystem().type() == FileSystem::Type::Luks2 )
+        {
+            QString luksDevice = getLuksLvmDevice( partition );
+            if ( !luksDevice.isEmpty() )
+            {
+                isLvmPv = true;
+                pvPath = luksDevice; // Use the mapper device for LUKS
+                cDebug() << Logger::SubEntry << "Found LUKS-encrypted LVM PV:" << pvPath;
+            }
+        }
+
+        if ( !isLvmPv )
+        {
+            continue;
+        }
+
+        // Step 1: Find the Volume Group this PV belongs to
+        QString vgName = getVolumeGroupForPV( pvPath );
+        
+        // Step 2: Deactivate and remove the Volume Group (only once per VG)
+        if ( !vgName.isEmpty() && !processedVGs.contains( vgName ) )
+        {
+            processedVGs.insert( vgName );
+            
+            cDebug() << Logger::SubEntry << "Processing Volume Group:" << vgName;
+            
+            // First, deactivate the VG
+            QProcess vgDeactivateProcess;
+            vgDeactivateProcess.start( "vgchange", { "-an", vgName } );
+            vgDeactivateProcess.waitForFinished( 10000 );
+            
+            if ( vgDeactivateProcess.exitCode() == 0 )
+            {
+                cDebug() << Logger::SubEntry << "Deactivated Volume Group:" << vgName;
+            }
+            else
+            {
+                cWarning() << Logger::SubEntry 
+                           << "Failed to deactivate Volume Group:" << vgName
+                           << vgDeactivateProcess.readAllStandardError();
+            }
+            
+            // Then remove the VG
+            QProcess vgRemoveProcess;
+            vgRemoveProcess.start( "vgremove", { "-y", vgName } );
+            vgRemoveProcess.waitForFinished( 10000 );
+            
+            if ( vgRemoveProcess.exitCode() == 0 )
+            {
+                cDebug() << Logger::SubEntry << "Removed Volume Group:" << vgName;
+            }
+            else
+            {
+                cWarning() << Logger::SubEntry 
+                           << "Failed to remove Volume Group:" << vgName
+                           << vgRemoveProcess.readAllStandardError();
+            }
+        }
+        
+        // Step 3: Remove the Physical Volume label
+        QProcess pvRemoveProcess;
+        pvRemoveProcess.start( "pvremove", { "-y", pvPath } );
+        pvRemoveProcess.waitForFinished( 10000 );
+        
+        if ( pvRemoveProcess.exitCode() == 0 )
+        {
+            cDebug() << Logger::SubEntry << "Removed Physical Volume label from:" << pvPath;
+        }
+        else
+        {
+            cWarning() << Logger::SubEntry 
+                       << "Failed to remove Physical Volume label from:" << pvPath
+                       << pvRemoveProcess.readAllStandardError();
+        }
+    }
+    
+    // Additional step: Close any LUKS devices that might be open on this device
+    for ( auto it = PartitionIterator::begin( dev ); it != PartitionIterator::end( dev ); ++it )
+    {
+        Partition* partition = *it;
+        if ( !partition )
+        {
+            continue;
+        }
+        
+        if ( partition->fileSystem().type() == FileSystem::Type::Luks
+             || partition->fileSystem().type() == FileSystem::Type::Luks2 )
+        {
+            const FS::luks* luksFs = static_cast< const FS::luks* >( &partition->fileSystem() );
+            if ( luksFs && luksFs->isCryptOpen() && !luksFs->mapperName().isEmpty() )
+            {
+                QString mapperName = luksFs->mapperName();
+                cDebug() << Logger::SubEntry << "Closing LUKS device:" << mapperName;
+                
+                QProcess cryptCloseProcess;
+                cryptCloseProcess.start( "cryptsetup", { "close", mapperName } );
+                cryptCloseProcess.waitForFinished( 5000 );
+                
+                if ( cryptCloseProcess.exitCode() == 0 )
+                {
+                    cDebug() << Logger::SubEntry << "Closed LUKS device:" << mapperName;
+                }
+                else
+                {
+                    cWarning() << Logger::SubEntry 
+                               << "Failed to close LUKS device:" << mapperName
+                               << cryptCloseProcess.readAllStandardError();
+                }
+            }
+        }
+    }
+    
+    cDebug() << "LVM cleanup completed for" << dev->deviceNode();
+}
 
 static quint64
 swapSuggestion( const quint64 availableSpaceB, Config::SwapChoice swap )
@@ -87,6 +318,12 @@ void
 doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionOptions o )
 {
     Calamares::GlobalStorage* gs = Calamares::JobQueue::instance()->globalStorage();
+
+    // Step 0: Clear any existing LVM setup on the device before creating new partition table
+    // This ensures that LVM physical volumes, volume groups, and logical volumes
+    // are properly cleaned up before the disk is wiped.
+    cDebug() << "doAutopartition: clearing LVM setup on" << dev->deviceNode();
+    clearLvmOnDevice( dev );
 
     const bool isEfi = PartUtils::isEfiSystem();
     

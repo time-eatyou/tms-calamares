@@ -175,6 +175,11 @@ getDevices( DeviceType which )
             cDebug() << Logger::SubEntry << "Removing floppy disk" << it;
             it = removeInAllModes( devices, it );
         }
+        else if ( ( *it )->type() == Device::Type::LVM_Device )
+        {
+            cDebug() << Logger::SubEntry << "Removing LVM volume group" << it;
+            it = removeInAllModes( devices, it );
+        }
         else if ( writableOnly && hasRootPartition( *it ) )
         {
             cDebug() << Logger::SubEntry << "Removing device with root filesystem (/) on it" << it;

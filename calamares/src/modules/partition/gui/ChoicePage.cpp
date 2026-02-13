@@ -46,6 +46,7 @@
 
 #include <kpmcore/core/device.h>
 #include <kpmcore/core/softwareraid.h>
+#include <kpmcore/fs/lvm2_pv.h>
 
 #include <QBoxLayout>
 #include <QButtonGroup>
@@ -1349,6 +1350,9 @@ ChoicePage::setupActions()
         matchTableType = m_config->acceptPartitionTableType( tableType );
     }
 
+    bool containsLvmPv = false;  // Track if device contains LVM physical volumes
+    bool containsNonLvmPartitions = false;  // Track if device has non-LVM partitions
+    
     for ( auto it = PartitionIterator::begin( currentDevice ); it != PartitionIterator::end( currentDevice ); ++it )
     {
         if ( PartUtils::canBeResized( *it, o ) )
@@ -1364,6 +1368,19 @@ ChoicePage::setupActions()
         if ( ( *it )->isMounted() )
         {
             atLeastOneIsMounted = true;
+        }
+        // Check for LVM PV filesystem type
+        if ( ( *it )->fileSystem().type() == FileSystem::Type::Lvm2_PV )
+        {
+            containsLvmPv = true;
+            cDebug() << Logger::SubEntry << "contains LVM physical volume" << it;
+        }
+        else if ( !( *it )->roles().has( PartitionRole::Unallocated ) 
+                  && ( *it )->fileSystem().type() != FileSystem::Type::Unknown
+                  && ( *it )->fileSystem().type() != FileSystem::Type::Unformatted )
+        {
+            // This is a "real" partition with some filesystem (not empty space)
+            containsNonLvmPartitions = true;
         }
     }
 
@@ -1419,9 +1436,19 @@ ChoicePage::setupActions()
         force_uncheck( m_grp, m_alongsideButton );
     }
 
-    if ( !atLeastOneIsMounted && !isInactiveRAID )
+    // Show erase button if:
+    // 1. No partitions are mounted AND not an inactive RAID, OR
+    // 2. The device contains LVM PVs and no "normal" partitions (mostly LVM setup)
+    bool showEraseButton = ( !atLeastOneIsMounted && !isInactiveRAID ) 
+                           || ( containsLvmPv && !containsNonLvmPartitions );
+    
+    if ( showEraseButton )
     {
-        m_eraseButton->show();  // None mounted
+        if ( containsLvmPv && !containsNonLvmPartitions )
+        {
+            cDebug() << Logger::SubEntry << "Enabling erase button for LVM PV device (despite mounted partitions)";
+        }
+        m_eraseButton->show();
     }
     else
     {

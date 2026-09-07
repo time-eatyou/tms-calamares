@@ -15,6 +15,7 @@
 #include "core/PartUtils.h"
 #include "core/PartitionCoreModule.h"
 #include "core/PartitionInfo.h"
+#include "core/PartitionTablePolicy.h"
 
 #include "GlobalStorage.h"
 #include "JobQueue.h"
@@ -27,6 +28,8 @@
 #include <kpmcore/core/partition.h>
 
 #include <QDir>
+
+#include <limits>
 
 using namespace Calamares::Units;
 
@@ -83,13 +86,33 @@ swapSuggestion( const quint64 availableSpaceB, Config::SwapChoice swap )
 namespace PartitionActions
 {
 
-void
-doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionOptions o )
+bool
+doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionOptions o, QString* error )
 {
-    Calamares::GlobalStorage* gs = Calamares::JobQueue::instance()->globalStorage();
+    if ( !core || !dev )
+    {
+        const QString message = QStringLiteral( "Automatic partitioning requires a valid core and device." );
+        if ( error )
+        {
+            *error = message;
+        }
+        return false;
+    }
+
+    auto* queue = Calamares::JobQueue::instance();
+    Calamares::GlobalStorage* gs = queue ? queue->globalStorage() : nullptr;
+    if ( !gs )
+    {
+        const QString message = QStringLiteral( "Automatic partitioning requires initialized global storage." );
+        if ( error )
+        {
+            *error = message;
+        }
+        return false;
+    }
 
     const bool isEfi = PartUtils::isEfiSystem();
-    
+
     bool createHybridBootloaderLayout = false;
     if ( gs->contains( "createHybridBootloaderLayout" ) ) {
         createHybridBootloaderLayout = gs->value( "createHybridBootloaderLayout" ).toBool();
@@ -107,13 +130,42 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
     // before that one, numbered 0..2047).
     qint64 firstFreeSector = Calamares::bytesToSectors( empty_space_sizeB, dev->logicalSize() );
 
-    PartitionTable::TableType partType = PartitionTable::nameToTableType( o.defaultPartitionTableType );
-    if ( partType == PartitionTable::unknownTableType )
+    const auto firmware = !QDir( QStringLiteral( "/sys/firmware" ) ).exists()
+        ? PartitionTablePolicy::FirmwareMode::Unknown
+        : ( createHybridBootloaderLayout
+                ? PartitionTablePolicy::FirmwareMode::Hybrid
+                : ( isEfi ? PartitionTablePolicy::FirmwareMode::Uefi : PartitionTablePolicy::FirmwareMode::Bios ) );
+    const PartitionTable::TableType configuredType =
+        PartitionTable::nameToTableType( o.defaultPartitionTableType );
+    const auto decision = PartitionTablePolicy::decide( dev->capacity(),
+                                                        dev->totalLogical(),
+                                                        dev->logicalSize(),
+                                                        firmware,
+                                                        configuredType );
+    if ( !decision.valid )
     {
-        partType = ( isEfi || createHybridBootloaderLayout ) ? PartitionTable::gpt : PartitionTable::msdos;
+        if ( error )
+        {
+            *error = decision.error;
+        }
+        cError() << "Refusing automatic partitioning on" << dev->deviceNode() << ":" << decision.error;
+        return false;
     }
-    // last usable sector possibly allowing for secondary GPT using 66 sectors (256 entries)
-    const qint64 lastUsableSector = dev->totalLogical() - ( partType == PartitionTable::gpt ? 67 : 1 );
+
+    const PartitionTable::TableType partType = decision.tableType;
+    const qint64 firstUsableSector = PartitionTable::defaultFirstUsable( *dev, partType );
+    const qint64 lastUsableSector = PartitionTable::defaultLastUsable( *dev, partType );
+    if ( firstUsableSector < 0 || lastUsableSector < firstUsableSector || lastUsableSector >= dev->totalLogical() )
+    {
+        const QString message = QStringLiteral( "The backend returned an invalid usable-sector range." );
+        if ( error )
+        {
+            *error = message;
+        }
+        cError() << "Refusing automatic partitioning on" << dev->deviceNode() << ":" << message;
+        return false;
+    }
+    firstFreeSector = qMax( firstFreeSector, firstUsableSector );
 
     // Looking up the defaultFsType (which should name a filesystem type)
     // will log an error and set the type to Unknown if there's something wrong.
@@ -121,26 +173,90 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
     PartUtils::canonicalFilesystemName( o.defaultFsType, &type );
     core->partitionLayout().setDefaultFsType( type == FileSystem::Unknown ? FileSystem::Ext4 : type );
 
-    core->createPartitionTable( dev, partType );
+    if ( !core->createPartitionTable( dev, partType ) )
+    {
+        const QString message = QStringLiteral( "The requested partition-table policy was rejected." );
+        if ( error )
+        {
+            *error = message;
+        }
+        return false;
+    }
 
-    if ( createHybridBootloaderLayout || isEfi )
+    qint64 firstBootSector = firstFreeSector;
+    if ( decision.needsBiosBoot )
+    {
+        const qint64 biosSectorCount = Calamares::bytesToSectors( 8_MiB, dev->logicalSize() );
+        if ( biosSectorCount <= 0 || firstBootSector > lastUsableSector - biosSectorCount + 1 )
+        {
+            const QString message = QStringLiteral( "There is not enough verified space for the BIOS Boot partition." );
+            if ( error )
+            {
+                *error = message;
+            }
+            core->revertDevice( dev );
+            cError() << "Refusing automatic partitioning on" << dev->deviceNode() << ":" << message;
+            return false;
+        }
+        const qint64 lastSector = firstBootSector + biosSectorCount - 1;
+        Partition* biosPartition = KPMHelpers::createNewPartition( dev->partitionTable(),
+                                                                    *dev,
+                                                                    PartitionRole( PartitionRole::Primary ),
+                                                                    FileSystem::Unformatted,
+                                                                    QString(),
+                                                                    firstBootSector,
+                                                                    lastSector,
+                                                                    KPM_PARTITION_FLAG( None ) );
+        if ( !biosPartition )
+        {
+            if ( error )
+            {
+                *error = QStringLiteral( "The BIOS Boot partition could not be represented by the backend." );
+            }
+            core->revertDevice( dev );
+            return false;
+        }
+        core->createPartition( dev, biosPartition, KPM_PARTITION_FLAG( BiosGrub ) );
+        firstBootSector = lastSector + 1;
+    }
+
+    if ( decision.needsEfiSystemPartition )
     {
         qint64 uefisys_part_sizeB = PartUtils::efiFilesystemRecommendedSize();
         qint64 efiSectorCount = Calamares::bytesToSectors( uefisys_part_sizeB, dev->logicalSize() );
-        Q_ASSERT( efiSectorCount > 0 );
+        if ( efiSectorCount <= 0 || firstBootSector > lastUsableSector - efiSectorCount + 1 )
+        {
+            const QString message = QStringLiteral( "There is not enough verified space for the EFI System Partition." );
+            if ( error )
+            {
+                *error = message;
+            }
+            core->revertDevice( dev );
+            cError() << "Refusing automatic partitioning on" << dev->deviceNode() << ":" << message;
+            return false;
+        }
 
         // Since sectors count from 0, and this partition is created starting
         // at firstFreeSector, we need efiSectorCount sectors, numbered
         // firstFreeSector..firstFreeSector+efiSectorCount-1.
-        qint64 lastSector = firstFreeSector + efiSectorCount - 1;
+        qint64 lastSector = firstBootSector + efiSectorCount - 1;
         Partition* efiPartition = KPMHelpers::createNewPartition( dev->partitionTable(),
                                                                   *dev,
                                                                   PartitionRole( PartitionRole::Primary ),
                                                                   FileSystem::Fat32,
                                                                   QString(),
-                                                                  firstFreeSector,
+                                                                  firstBootSector,
                                                                   lastSector,
                                                                   KPM_PARTITION_FLAG( None ) );
+        if ( !efiPartition )
+        {
+            if ( error )
+            {
+                *error = QStringLiteral( "The EFI System Partition could not be represented by the backend." );
+            }
+            core->revertDevice( dev );
+            return false;
+        }
         PartitionInfo::setFormat( efiPartition, true );
         PartitionInfo::setMountPoint( efiPartition, o.efiPartitionMountPoint );
         if ( gs->contains( "efiSystemPartitionName" ) )
@@ -148,27 +264,10 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
             efiPartition->setLabel( gs->value( "efiSystemPartitionName" ).toString() );
         }
         core->createPartition( dev, efiPartition, KPM_PARTITION_FLAG_ESP );
-        firstFreeSector = lastSector + 1;
-
-        if ( createHybridBootloaderLayout )
-        {
-            qint64 bios_part_sizeB = 8_MiB;
-            qint64 biosSectorCount = Calamares::bytesToSectors( bios_part_sizeB, dev->logicalSize() );
-            Q_ASSERT( biosSectorCount > 0 );
-
-            qint64 lastSector = firstFreeSector + biosSectorCount - 1;
-            Partition* biosPartition = KPMHelpers::createNewPartition( dev->partitionTable(),
-                                                                       *dev,
-                                                                       PartitionRole( PartitionRole::Primary ),
-                                                                       FileSystem::Unformatted,
-                                                                       QString(),
-                                                                       firstFreeSector,
-                                                                       lastSector,
-                                                                       KPM_PARTITION_FLAG( None ) );
-            core->createPartition( dev, biosPartition, KPM_PARTITION_FLAG( BiosGrub ) );
-            firstFreeSector = lastSector + 1;
-        }
+        firstBootSector = lastSector + 1;
     }
+
+    firstFreeSector = firstBootSector;
 
     const bool mayCreateSwap
         = ( o.swap == Config::SwapChoice::SmallSwap ) || ( o.swap == Config::SwapChoice::FullSwap );
@@ -178,12 +277,38 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
     const quint64 sectorSize = quint64( dev->logicalSize() );
     if ( mayCreateSwap )
     {
-        quint64 availableSpaceB = quint64( lastUsableSector - firstFreeSector + 1 ) * sectorSize;
+        const qint64 availableSectors = lastUsableSector - firstFreeSector + 1;
+        if ( availableSectors <= 0 || quint64( availableSectors ) > std::numeric_limits< quint64 >::max() / sectorSize )
+        {
+            const QString message = QStringLiteral( "The verified usable-sector range cannot be represented safely." );
+            if ( error )
+            {
+                *error = message;
+            }
+            core->revertDevice( dev );
+            cError() << "Refusing automatic partitioning on" << dev->deviceNode() << ":" << message;
+            return false;
+        }
+        quint64 availableSpaceB = quint64( availableSectors ) * sectorSize;
         suggestedSwapSizeB = swapSuggestion( availableSpaceB, o.swap );
         // Space required by this installation is what the distro claims is needed
         // (via global configuration) plus the swap size plus a fudge factor of
         // 0.6GiB (this was 2.1GiB up to Calamares 3.2.2).
-        quint64 requiredSpaceB = o.requiredSpaceB + 600_MiB + suggestedSwapSizeB;
+        constexpr quint64 fudgeSpaceB = 600_MiB;
+        if ( o.requiredSpaceB > std::numeric_limits< quint64 >::max() - fudgeSpaceB
+             || suggestedSwapSizeB
+                 > std::numeric_limits< quint64 >::max() - o.requiredSpaceB - fudgeSpaceB )
+        {
+            const QString message = QStringLiteral( "The requested installation and swap sizes overflow the supported range." );
+            if ( error )
+            {
+                *error = message;
+            }
+            core->revertDevice( dev );
+            cError() << "Refusing automatic partitioning on" << dev->deviceNode() << ":" << message;
+            return false;
+        }
+        const quint64 requiredSpaceB = o.requiredSpaceB + fudgeSpaceB + suggestedSwapSizeB;
 
         // If there is enough room for ESP + root + swap, create swap, otherwise don't.
         shouldCreateSwap = availableSpaceB > requiredSpaceB;
@@ -192,7 +317,23 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
     qint64 lastSectorForRoot = lastUsableSector;
     if ( shouldCreateSwap )
     {
-        lastSectorForRoot -= suggestedSwapSizeB / sectorSize + 1;
+        const quint64 swapSectorCount = suggestedSwapSizeB / sectorSize + 1;
+        const qint64 availableSectors = lastUsableSector - firstFreeSector + 1;
+        if ( availableSectors <= 0
+             || swapSectorCount > quint64( availableSectors )
+             || swapSectorCount > quint64( std::numeric_limits< qint64 >::max() )
+             || firstFreeSector > lastUsableSector - qint64( swapSectorCount ) )
+        {
+            const QString message = QStringLiteral( "The requested swap size does not fit the verified usable-sector range." );
+            if ( error )
+            {
+                *error = message;
+            }
+            core->revertDevice( dev );
+            cError() << "Refusing automatic partitioning on" << dev->deviceNode() << ":" << message;
+            return false;
+        }
+        lastSectorForRoot -= qint64( swapSectorCount );
     }
 
     core->layoutApply( dev, firstFreeSector, lastSectorForRoot, o.luksFsType, o.luksPassphrase );
@@ -224,6 +365,17 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
                                                                      o.luksPassphrase,
                                                                      KPM_PARTITION_FLAG( None ) );
         }
+        if ( !swapPartition )
+        {
+            const QString message = QStringLiteral( "The swap partition could not be represented by the backend." );
+            if ( error )
+            {
+                *error = message;
+            }
+            core->revertDevice( dev );
+            cError() << "Refusing automatic partitioning on" << dev->deviceNode() << ":" << message;
+            return false;
+        }
         PartitionInfo::setFormat( swapPartition, true );
         if ( gs->contains( "swapPartitionName" ) )
         {
@@ -233,6 +385,7 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
     }
 
     core->dumpQueue();
+    return true;
 }
 
 void

@@ -23,6 +23,7 @@
 #include "core/PartitionCoreModule.h"
 #include "core/PartitionInfo.h"
 #include "core/PartitionModel.h"
+#include "core/PartitionTablePolicy.h"
 #include "gui/CreatePartitionDialog.h"
 #include "gui/CreateVolumeGroupDialog.h"
 #include "gui/EditExistingPartitionDialog.h"
@@ -238,11 +239,43 @@ PartitionPage::onNewPartitionTableClicked()
         ui.mbrRadioButton->setChecked( true );
     }
 
-    ui.areYouSureLabel->setText( areYouSure );
+    const auto firmware = !QDir( QStringLiteral( "/sys/firmware" ) ).exists()
+        ? PartitionTablePolicy::FirmwareMode::Unknown
+        : ( PartUtils::isEfiSystem() ? PartitionTablePolicy::FirmwareMode::Uefi
+                                     : PartitionTablePolicy::FirmwareMode::Bios );
+    const auto automaticPolicy = PartitionTablePolicy::decide( device->capacity(),
+                                                               device->totalLogical(),
+                                                               device->logicalSize(),
+                                                               firmware );
+    const bool mbrAllowed = automaticPolicy.valid && automaticPolicy.tableType == PartitionTable::msdos;
+    ui.mbrRadioButton->setEnabled( mbrAllowed );
+    ui.gptRadioButton->setEnabled( automaticPolicy.valid );
+    if ( !mbrAllowed )
+    {
+        ui.gptRadioButton->setChecked( true );
+    }
+
+    ui.areYouSureLabel->setText( automaticPolicy.valid
+                                     ? areYouSure
+                                     : tr( "Partition-table creation is disabled: %1" ).arg( automaticPolicy.error ) );
     if ( dlg->exec() == QDialog::Accepted )
     {
         PartitionTable::TableType type = ui.mbrRadioButton->isChecked() ? PartitionTable::msdos : PartitionTable::gpt;
-        m_core->createPartitionTable( device, type );
+        if ( !m_core->createPartitionTable( device, type ) )
+        {
+            const auto selectedPolicy = PartitionTablePolicy::decide( device->capacity(),
+                                                                       device->totalLogical(),
+                                                                       device->logicalSize(),
+                                                                       firmware,
+                                                                       type );
+            const QString reason = selectedPolicy.error.isEmpty()
+                ? tr( "The device is unavailable or is protected by a storage dependency." )
+                : selectedPolicy.error;
+            QMessageBox::critical( this,
+                                   tr( "Partition table creation blocked" ),
+                                   tr( "The selected partition-table layout is not supported for this device: %1" )
+                                       .arg( reason ) );
+        }
     }
     delete dlg;
     // PartionModelReset isn't emitted after createPartitionTable, so we have to manually update

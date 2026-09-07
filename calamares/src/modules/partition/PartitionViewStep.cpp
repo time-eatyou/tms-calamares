@@ -17,6 +17,7 @@
 #include "core/BootLoaderModel.h"
 #include "core/DeviceModel.h"
 #include "core/PartitionCoreModule.h"
+#include "core/PartitionInfo.h"
 #include "gui/ChoicePage.h"
 #include "gui/PartitionBarsView.h"
 #include "gui/PartitionLabelsView.h"
@@ -491,33 +492,51 @@ shouldWarnForGPTOnBIOS( const PartitionCoreModule* core )
 
     auto [ r, device ] = core->bootLoaderModel()->findBootLoader( core->bootLoaderInstallPath() );
     Q_UNUSED( r );
-    if ( device )
-    {
-        auto* table = device->partitionTable();
-        cDebug() << "Found device for bootloader" << device->deviceNode();
-        if ( table && table->type() == PartitionTable::TableType::gpt )
-        {
-            // So this is a BIOS system, and the bootloader will be installed on a GPT system
-            for ( const auto& partition : std::as_const( table->children() ) )
-            {
-                using Calamares::Units::operator""_MiB;
-                if ( ( partition->activeFlags() & KPM_PARTITION_FLAG( BiosGrub ) )
-                     && ( partition->fileSystem().type() == FileSystem::Unformatted )
-                     && ( partition->capacity() >= 8_MiB ) )
-                {
-                    cDebug() << Logger::SubEntry << "Partition" << partition->devicePath() << partition->partitionPath()
-                             << "is a suitable" << biosFlagName << "partition";
-                    return false;
-                }
-            }
-        }
-        cDebug() << Logger::SubEntry << "No suitable partition for" << biosFlagName << "found";
-    }
-    else
+    if ( !device )
     {
         cDebug() << "Found no device for" << core->bootLoaderInstallPath();
+        return false;
     }
+
+    auto* table = device->partitionTable();
+    cDebug() << "Found device for bootloader" << device->deviceNode();
+    if ( !table || table->type() != PartitionTable::TableType::gpt )
+    {
+        return false;
+    }
+
+    // So this is a BIOS system, and the bootloader will be installed on a GPT system.
+    for ( const auto& partition : std::as_const( table->children() ) )
+    {
+        using Calamares::Units::operator""_MiB;
+        if ( ( partition->activeFlags() & KPM_PARTITION_FLAG( BiosGrub ) )
+             && ( partition->fileSystem().type() == FileSystem::Unformatted )
+             && ( partition->capacity() >= 8_MiB ) )
+        {
+            cDebug() << Logger::SubEntry << "Partition" << partition->devicePath() << partition->partitionPath()
+                     << "is a suitable" << biosFlagName << "partition";
+            return false;
+        }
+    }
+    cDebug() << Logger::SubEntry << "No suitable partition for" << biosFlagName << "found";
     return true;
+}
+
+static bool
+hasConfiguredEfiSystemPartition( const PartitionCoreModule* core )
+{
+    const QString expectedMountPoint
+        = Calamares::JobQueue::instance()->globalStorage()->value( "efiSystemPartition" ).toString();
+    for ( const auto* partition : core->efiSystemPartitions() )
+    {
+        if ( partition && PartUtils::isEfiFilesystemSuitableType( partition )
+             && ( partition->activeFlags() & KPM_PARTITION_FLAG( Boot ) )
+             && PartitionInfo::mountPoint( partition ) == expectedMountPoint )
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool
@@ -915,7 +934,7 @@ PartitionViewStep::setConfigurationMap( const QVariantMap& configurationMap )
     if ( partitionTableName.isEmpty() )
     {
         cWarning() << "Partition-module setting *defaultPartitionTableType* is unset, "
-                      "will use gpt for efi or msdos for bios";
+                      "will use the capacity- and firmware-driven storage policy";
     }
     gs->insert( "defaultPartitionTableType", partitionTableName );
     gs->insert( "createHybridBootloaderLayout",
@@ -971,6 +990,18 @@ PartitionViewStep::checkRequirements()
 #else
         true  // required
 #endif
+    } );
+
+    const bool validateBootLayout = m_core->isDirty();
+    const bool bootLayoutSatisfied = !validateBootLayout
+        || ( PartUtils::isEfiSystem() ? hasConfiguredEfiSystemPartition( m_core )
+                                      : !shouldWarnForGPTOnBIOS( m_core ) );
+    l.append( {
+        QLatin1String( "boot-layout" ),
+        [] { return tr( "has a boot partition layout supported by the selected firmware mode." ); },
+        [] { return tr( "The selected boot partition layout is incomplete or unsupported." ); },
+        bootLayoutSatisfied,
+        true
     } );
 
     return l;

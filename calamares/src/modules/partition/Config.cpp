@@ -17,6 +17,8 @@
 #include "utils/Logger.h"
 #include "utils/Variant.h"
 
+#include <QDir>
+
 Config::Config( QObject* parent )
     : QObject( parent )
 {
@@ -271,7 +273,15 @@ static void
 fillGSConfigurationEFI( Calamares::GlobalStorage* gs, const QVariantMap& configurationMap )
 {
     // Set up firmwareType global storage entry. This is used, e.g. by the bootloader module.
-    QString firmwareType( PartUtils::isEfiSystem() ? QStringLiteral( "efi" ) : QStringLiteral( "bios" ) );
+    QString firmwareType;
+    if ( !QDir( QStringLiteral( "/sys/firmware" ) ).exists() )
+    {
+        firmwareType = QStringLiteral( "unknown" );
+    }
+    else
+    {
+        firmwareType = PartUtils::isEfiSystem() ? QStringLiteral( "efi" ) : QStringLiteral( "bios" );
+    }
     gs->insert( "firmwareType", firmwareType );
 
     bool ok = false;

@@ -75,7 +75,10 @@ struct AutoPartitionOptions : ReplacePartitionOptions
  * @param dev the device to wipe.
  * @param options settings for autopartitioning.
  */
-void doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionOptions options );
+bool doAutopartition( PartitionCoreModule* core,
+                      Device* dev,
+                      Choices::AutoPartitionOptions options,
+                      QString* error = nullptr );
 
 /**
  * @brief doReplacePartition sets up replace-partitioning with the given partition.

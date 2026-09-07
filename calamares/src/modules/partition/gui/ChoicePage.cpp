@@ -17,6 +17,7 @@
 
 #include "core/BootLoaderModel.h"
 #include "core/DeviceModel.h"
+#include "core/DeviceIdentity.h"
 #include "core/KPMHelpers.h"
 #include "core/OsproberEntry.h"
 #include "core/PartUtils.h"
@@ -184,7 +185,7 @@ ChoicePage::init( PartitionCoreModule* core )
              [ = ]
              {
                  setModelToComboBox( m_drivesCombo, core->deviceModel() );
-                 m_drivesCombo->setCurrentIndex( m_lastSelectedDeviceIndex );
+                 restoreSelectedDevice();
              } );
     setModelToComboBox( m_drivesCombo, core->deviceModel() );
 
@@ -365,9 +366,51 @@ ChoicePage::setupChoices()
 Device*
 ChoicePage::selectedDevice()
 {
-    Device* const currentDevice
-        = m_core->deviceModel()->deviceForIndex( m_core->deviceModel()->index( m_drivesCombo->currentIndex() ) );
+    if ( !m_drivesCombo || m_drivesCombo->currentIndex() < 0 )
+    {
+        return nullptr;
+    }
+    Device* const currentDevice = m_core->deviceModel()->deviceForIndex(
+        m_core->deviceModel()->index( m_drivesCombo->currentIndex(), 0 ) );
     return currentDevice;
+}
+
+void
+ChoicePage::restoreSelectedDevice()
+{
+    if ( !m_drivesCombo || !m_core || !m_core->deviceModel() )
+    {
+        return;
+    }
+
+    QModelIndex selected = m_core->deviceModel()->indexForStableIdentity( m_lastSelectedDeviceIdentity );
+    if ( selected.isValid() )
+    {
+        m_drivesCombo->setCurrentIndex( selected.row() );
+        return;
+    }
+    if ( !m_lastSelectedDeviceIdentity.isEmpty() )
+    {
+        cWarning() << "Previously selected device identity disappeared or changed during a rescan:"
+                   << m_lastSelectedDeviceIdentity;
+        m_drivesCombo->setCurrentIndex( -1 );
+        return;
+    }
+    selected = m_core->deviceModel()->indexForDeviceNode( m_lastSelectedDevicePath );
+    if ( !m_lastSelectedDevicePath.isEmpty() && !selected.isValid() )
+    {
+        cWarning() << "Previously selected device disappeared during a rescan:" << m_lastSelectedDevicePath;
+        m_drivesCombo->setCurrentIndex( -1 );
+        return;
+    }
+    if ( !selected.isValid() && m_core->deviceModel()->rowCount() > 0 )
+    {
+        selected = m_core->deviceModel()->index( 0, 0 );
+    }
+    if ( selected.isValid() )
+    {
+        m_drivesCombo->setCurrentIndex( selected.row() );
+    }
 }
 
 void
@@ -445,10 +488,14 @@ ChoicePage::continueApplyDeviceChoice()
     // Preview setup done. Now we show/hide choices as needed.
     setupActions();
 
-    cDebug() << "Previous device" << m_lastSelectedDeviceIndex << "new device" << m_drivesCombo->currentIndex();
-    if ( m_lastSelectedDeviceIndex != m_drivesCombo->currentIndex() )
+    const QString currentDevicePath = currd->deviceNode();
+    cDebug() << "Previous device" << m_lastSelectedDevicePath << "new device" << currentDevicePath;
+    const QString currentDeviceIdentity = PartitionStorage::stableIdentity( currd );
+    if ( m_lastSelectedDeviceIdentity != currentDeviceIdentity || m_lastSelectedDevicePath != currentDevicePath )
     {
         m_lastSelectedDeviceIndex = m_drivesCombo->currentIndex();
+        m_lastSelectedDevicePath = currentDevicePath;
+        m_lastSelectedDeviceIdentity = currentDeviceIdentity;
         m_config->setInstallChoice( m_config->initialInstallChoice() );
         checkInstallChoiceRadioButton( m_config->installChoice() );
     }
@@ -514,26 +561,63 @@ ChoicePage::applyActionChoice( InstallChoice choice )
                                                                       gs->value( "requiredStorageGiB" ).toDouble() ),
                                                                   m_config->swapChoice() };
 
+        Device* eraseDevice = selectedDevice();
+        if ( !eraseDevice )
+        {
+            m_messageLabel->setText( tr( "Automatic partitioning was blocked: no storage device is selected.", "@info" ) );
+            m_messageLabel->show();
+            m_config->setInstallChoice( InstallChoice::NoChoice );
+            updateNextEnabled();
+            break;
+        }
+        const QString eraseDeviceNode = eraseDevice->deviceNode();
+        const auto resolveEraseDevice = [ this, eraseDeviceNode ]
+        {
+            const QModelIndex index = m_core->deviceModel()->indexForDeviceNode( eraseDeviceNode );
+            return index.isValid() ? m_core->deviceModel()->deviceForIndex( index ) : nullptr;
+        };
+
+        const auto applyErase = [ this, options, resolveEraseDevice ]
+        {
+            QString error;
+            Device* target = resolveEraseDevice();
+            if ( !target )
+            {
+                error = tr( "The selected storage device disappeared during rescan." );
+            }
+            if ( !target || !PartitionActions::doAutopartition( m_core, target, options, &error ) )
+            {
+                m_messageLabel->setText( tr( "Automatic partitioning was blocked: %1", "@info" )
+                                             .arg( error.toHtmlEscaped() ) );
+                m_messageLabel->show();
+                m_config->setInstallChoice( InstallChoice::NoChoice );
+                updateNextEnabled();
+                return;
+            }
+            Q_EMIT deviceChosen();
+        };
+
         if ( m_core->isDirty() )
         {
             ScanningDialog::run(
                 QtConcurrent::run(
-                    [ = ]
-                    {
-                        QMutexLocker locker( &m_coreMutex );
-                        m_core->revertDevice( selectedDevice() );
-                    } ),
-                [ = ]
+                [ this, resolveEraseDevice ]
                 {
-                    PartitionActions::doAutopartition( m_core, selectedDevice(), options );
-                    Q_EMIT deviceChosen();
+                    QMutexLocker locker( &m_coreMutex );
+                    if ( Device* target = resolveEraseDevice() )
+                    {
+                        m_core->revertDevice( target );
+                    }
+                } ),
+                [ applyErase ]
+                {
+                    applyErase();
                 },
                 this );
         }
         else
         {
-            PartitionActions::doAutopartition( m_core, selectedDevice(), options );
-            Q_EMIT deviceChosen();
+            applyErase();
         }
     }
     break;
@@ -932,7 +1016,7 @@ ChoicePage::doReplaceSelectedPartition( const QModelIndex& current )
             updateNextEnabled();
             if ( !m_bootloaderComboBox.isNull() && m_bootloaderComboBox->currentIndex() < 0 )
             {
-                m_bootloaderComboBox->setCurrentIndex( m_lastSelectedDeviceIndex );
+                Calamares::restoreSelectedBootLoader( *m_bootloaderComboBox, m_core->bootLoaderInstallPath() );
             }
         },
         this );
@@ -1512,9 +1596,20 @@ OsproberEntryList
 ChoicePage::getOsproberEntriesForDevice( Device* device ) const
 {
     OsproberEntryList eList;
+    if ( !device )
+    {
+        return eList;
+    }
+
+    const QString deviceNode = device->deviceNode();
     for ( const OsproberEntry& entry : m_core->osproberEntries() )
     {
-        if ( entry.path.startsWith( device->deviceNode() ) )
+        const QString suffix = entry.path.startsWith( deviceNode ) ? entry.path.mid( deviceNode.size() ) : QString();
+        const bool isDevice = entry.path == deviceNode;
+        const bool isSataLikePartition = !suffix.isEmpty() && suffix.front().isDigit();
+        const bool isPPartition = suffix.size() > 1 && suffix.front() == QLatin1Char( 'p' )
+            && suffix.at( 1 ).isDigit();
+        if ( isDevice || isSataLikePartition || isPPartition )
         {
             eList.append( entry );
         }
@@ -1661,7 +1756,17 @@ ChoicePage::lastSelectedDeviceIndex()
 void
 ChoicePage::setLastSelectedDeviceIndex( int index )
 {
+    if ( !m_core || !m_core->deviceModel() || index < 0 || index >= m_core->deviceModel()->rowCount() )
+    {
+        return;
+    }
+
     m_lastSelectedDeviceIndex = index;
+    if ( Device* device = m_core->deviceModel()->deviceForIndex( m_core->deviceModel()->index( index, 0 ) ) )
+    {
+        m_lastSelectedDevicePath = device->deviceNode();
+        m_lastSelectedDeviceIdentity = PartitionStorage::stableIdentity( device );
+    }
     m_drivesCombo->setCurrentIndex( m_lastSelectedDeviceIndex );
 }
 
@@ -1721,7 +1826,7 @@ ChoicePage::createBootloaderPanel()
                     m_bootloaderComboBox->setModel( m_core->bootLoaderModel() );
                 }
 
-                m_bootloaderComboBox->setCurrentIndex( m_lastSelectedDeviceIndex );
+                Calamares::restoreSelectedBootLoader( *m_bootloaderComboBox, m_core->bootLoaderInstallPath() );
             }
         },
         Qt::QueuedConnection );

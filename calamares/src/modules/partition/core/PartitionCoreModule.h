@@ -128,7 +128,7 @@ public:
      */
     BootLoaderModel* bootLoaderModel() const;
 
-    void createPartitionTable( Device* device, PartitionTable::TableType type );
+    bool createPartitionTable( Device* device, PartitionTable::TableType type );
 
     /**
      * @brief Add a job to do the actual partition-creation.

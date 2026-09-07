@@ -132,6 +132,7 @@ private:
     OsproberEntryList getOsproberEntriesForDevice( Device* device ) const;
     void doAlongsideApply();
     void setupEfiSystemPartitionSelector();
+    void restoreSelectedDevice();
 
     // Translations support
     void updateSwapChoicesTr();
@@ -169,6 +170,8 @@ private:
     QPointer< QComboBox > m_efiComboBox;
 
     int m_lastSelectedDeviceIndex = -1;
+    QString m_lastSelectedDevicePath;
+    QString m_lastSelectedDeviceIdentity;
     int m_osproberEntriesCount = -1;
     QString m_osproberOneEntryName;
 

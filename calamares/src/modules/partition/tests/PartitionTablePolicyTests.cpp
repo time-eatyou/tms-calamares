@@ -18,6 +18,7 @@ private Q_SLOTS:
     void legacyDiskJustBelowTwoTiBUsesMbr();
     void legacyTwoTiBDiskUsesGptAndBiosBoot();
     void uefiUsesGptAndEsp();
+    void fourKnAtTwoTiBUsesGpt();
     void explicitMbrIsRejectedWhenPolicyRequiresGpt();
     void invalidGeometryIsRejected();
     void unknownFirmwareIsRejected();
@@ -86,6 +87,21 @@ PartitionTablePolicyTests::uefiUsesGptAndEsp()
     QCOMPARE( result.tableType, PartitionTable::gpt );
     QVERIFY( !result.needsBiosBoot );
     QVERIFY( result.needsEfiSystemPartition );
+}
+
+void
+PartitionTablePolicyTests::fourKnAtTwoTiBUsesGpt()
+{
+    constexpr qint64 sectorSize = 4096;
+    constexpr qint64 capacity = 2LL * 1024LL * 1024LL * 1024LL * 1024LL;
+    const auto result = PartitionTablePolicy::decide( capacity,
+                                                      capacity / sectorSize,
+                                                      sectorSize,
+                                                      PartitionTablePolicy::FirmwareMode::Bios );
+
+    QVERIFY( result.valid );
+    QCOMPARE( result.tableType, PartitionTable::gpt );
+    QVERIFY( result.needsBiosBoot );
 }
 
 void

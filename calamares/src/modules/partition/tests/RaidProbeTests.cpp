@@ -18,6 +18,7 @@ private Q_SLOTS:
     void recognizesExplicitInactiveAssemblyCandidate();
     void ignoresDeviceCountAsMember();
     void rejectsMetadataConflict();
+    void rejectsUnsupportedAssemblyLevel();
     void doesNotTreatMdstatPreambleAsArray();
 };
 
@@ -126,6 +127,17 @@ RaidProbeTests::rejectsMetadataConflict()
     QVERIFY( arrays.constFirst().identityConflict );
     QVERIFY( !arrays.constFirst().supportedNativeRaid1 );
     QVERIFY( !arrays.constFirst().readOnlyAssemblyCandidate );
+}
+
+void
+RaidProbeTests::rejectsUnsupportedAssemblyLevel()
+{
+    const auto arrays = PartitionRaid::parseMdadmScan(
+        QStringLiteral( "ARRAY /dev/md/4 metadata=1.2 UUID=eeee level=raid5 devices=/dev/sdg1,/dev/sdh1\n" ) );
+
+    QCOMPARE( arrays.size(), 1 );
+    QVERIFY( !arrays.constFirst().readOnlyAssemblyCandidate );
+    QVERIFY( arrays.constFirst().assemblyReason.contains( QStringLiteral( "only RAID1" ) ) );
 }
 
 void

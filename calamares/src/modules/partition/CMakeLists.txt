@@ -71,6 +71,7 @@ if(KPMcore_FOUND)
             core/PartitionTablePolicy.cpp
             core/PartUtils.cpp
             core/RaidProbe.cpp
+            core/StorageExecutionGuard.cpp
             gui/BootInfoWidget.cpp
             gui/ChoicePage.cpp
             gui/CreatePartitionDialog.cpp

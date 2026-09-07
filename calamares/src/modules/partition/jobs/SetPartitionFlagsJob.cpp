@@ -146,5 +146,5 @@ SetPartFlagsJob::exec()
     SetPartFlagsOperation op( *m_device, *partition(), m_flags );
     connect( &op, &Operation::progress, this, &SetPartFlagsJob::iprogress );
     return KPMHelpers::execute(
-        op, tr( "The installer failed to set flags on partition %1." ).arg( m_partition->partitionPath() ) );
+        op, tr( "The installer failed to set flags on partition %1." ).arg( m_partition->partitionPath() ), m_device );
 }

@@ -12,7 +12,9 @@
 #include "DeletePartitionJob.h"
 
 #include "core/KPMHelpers.h"
+#include "core/StorageExecutionGuard.h"
 
+#include "partition/Sync.h"
 #include "utils/Logger.h"
 #include "utils/System.h"
 
@@ -43,8 +45,17 @@ isZfs( Partition* partition )
  *
  */
 static Calamares::JobResult
-removePartition( Partition* partition )
+removePartition( Device* device, Partition* partition )
 {
+    const auto expected = PartitionStorage::captureExecutionIdentity( device );
+    QString probeError;
+    if ( !PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "before ZFS sfdisk delete" ), &probeError ) )
+    {
+        return Calamares::JobResult::error(
+            QCoreApplication::translate( DeletePartitionJob::staticMetaObject.className(), "Cannot verify the target disk" ),
+            probeError );
+    }
+
     const QStringList command { "sfdisk", "--delete", "--force", partition->devicePath(),
                                 QString::number( partition->number() ) };
     cDebug() << "ZFS sfdisk command:" << Logger::RedactedCommand( command );
@@ -60,6 +71,17 @@ removePartition( Partition* partition )
     }
     else
     {
+        Calamares::Partition::sync();
+        if ( !PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "after ZFS sfdisk delete" ), &probeError )
+             || !PartitionStorage::matchesExecutionIdentity( device, expected, &probeError ) )
+        {
+            return Calamares::JobResult::error(
+                QCoreApplication::translate( DeletePartitionJob::staticMetaObject.className(), "Cannot verify the target disk" ),
+                QCoreApplication::translate( DeletePartitionJob::staticMetaObject.className(),
+                                             "sfdisk reported a write, but the target disk could not be verified. "
+                                             "The operation will not be retried. " )
+                    + probeError );
+        }
         return Calamares::JobResult::ok();
     }
 }
@@ -95,11 +117,12 @@ DeletePartitionJob::exec()
     // This isn't what we want here so we delete the partition instead.
     if ( isZfs( m_partition ) )
     {
-        return removePartition( m_partition );
+        return removePartition( m_device, m_partition );
     }
 
     return KPMHelpers::execute( DeleteOperation( *m_device, m_partition ),
-                                tr( "The installer failed to delete partition %1." ).arg( m_partition->devicePath() ) );
+                                tr( "The installer failed to delete partition %1." ).arg( m_partition->devicePath() ),
+                                m_device );
 }
 
 void

@@ -12,20 +12,26 @@
 #include "CreatePartitionTableJob.h"
 
 #include "partition/PartitionIterator.h"
+#include "core/PartitionTablePolicy.h"
+#include "GlobalStorage.h"
+#include "JobQueue.h"
 #include "utils/Logger.h"
 #include "utils/System.h"
 
 #include "core/KPMHelpers.h"
+#include "core/RaidProbe.h"
 
 #include <kpmcore/core/device.h>
 #include <kpmcore/core/partition.h>
 #include <kpmcore/core/partitiontable.h>
+#include <kpmcore/core/softwareraid.h>
 #include <kpmcore/fs/filesystem.h>
 #include <kpmcore/ops/createpartitiontableoperation.h>
 #include <kpmcore/util/report.h>
 
 // Qt
 #include <QProcess>
+#include <QDir>
 
 using Calamares::Partition::PartitionIterator;
 
@@ -64,7 +70,62 @@ Calamares::JobResult
 CreatePartitionTableJob::exec()
 {
 
+    if ( !m_device )
+    {
+        return Calamares::JobResult::error( tr( "The installer cannot create a partition table without a valid "
+                                                "device model." ) );
+    }
+
+    const bool knownRaidMember = Calamares::JobQueue::instance() && Calamares::JobQueue::instance()->globalStorage()
+        ? PartitionRaid::isSnapshotMember(
+            Calamares::JobQueue::instance()->globalStorage()->value( "storageRaidSnapshot" ).toList(),
+            m_device->deviceNode() )
+        : false;
+    if ( m_device->type() == Device::Type::SoftwareRAID_Device || m_device->type() == Device::Type::FakeRAID_Device
+         || SoftwareRAID::isRaidMember( m_device->deviceNode() ) || knownRaidMember )
+    {
+        return Calamares::JobResult::error( tr( "The installer will not create a partition table on a software RAID device." ),
+                                            m_device->deviceNode() );
+    }
+
+    const bool efiSystem = QDir( QStringLiteral( "/sys/firmware/efi/efivars" ) ).exists()
+        || ( Calamares::JobQueue::instance() && Calamares::JobQueue::instance()->globalStorage()
+             && Calamares::JobQueue::instance()->globalStorage()->value( "armInstall" ).toBool() );
+    const auto firmware = !QDir( QStringLiteral( "/sys/firmware" ) ).exists()
+        ? PartitionTablePolicy::FirmwareMode::Unknown
+        : ( efiSystem ? PartitionTablePolicy::FirmwareMode::Uefi : PartitionTablePolicy::FirmwareMode::Bios );
+    const auto policy = PartitionTablePolicy::decide( m_device->capacity(),
+                                                      m_device->totalLogical(),
+                                                      m_device->logicalSize(),
+                                                      firmware,
+                                                      m_type );
+    if ( !policy.valid )
+    {
+        return Calamares::JobResult::error( tr( "The partition-table operation was blocked by the storage policy." ),
+                                            policy.error );
+    }
+
     PartitionTable* table = m_device->partitionTable();
+    if ( !table )
+    {
+        return Calamares::JobResult::error( tr( "The installer cannot create a partition table without a valid "
+                                                "partition-table model." ) );
+    }
+
+    const qint64 firstUsable = PartitionTable::defaultFirstUsable( *m_device, m_type );
+    const qint64 lastUsable = PartitionTable::defaultLastUsable( *m_device, m_type );
+    if ( firstUsable < 0 || lastUsable < firstUsable || lastUsable >= m_device->totalLogical() )
+    {
+        return Calamares::JobResult::error( tr( "The partition backend returned an invalid usable-sector range." ),
+                                            QStringLiteral( "first=%1 last=%2 total=%3" )
+                                                .arg( firstUsable )
+                                                .arg( lastUsable )
+                                                .arg( m_device->totalLogical() ) );
+    }
+
+    cDebug() << "Partition-table operation target:" << m_device->deviceNode() << "requested type"
+             << PartitionTable::tableTypeToName( m_type ) << "capacity" << m_device->capacity() << "logical sectors"
+             << m_device->totalLogical() << "sector size" << m_device->logicalSize();
 
     if ( Logger::logLevelEnabled( Logger::LOGDEBUG ) )
     {
@@ -83,7 +144,8 @@ CreatePartitionTableJob::exec()
 
     return KPMHelpers::execute(
         CreatePartitionTableOperation( *m_device, table ),
-        tr( "The installer failed to create a partition table on %1." ).arg( m_device->name() ) );
+        tr( "The installer failed to create a partition table on %1." ).arg( m_device->name() ),
+        m_device );
 }
 
 void

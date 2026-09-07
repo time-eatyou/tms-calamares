@@ -13,6 +13,7 @@
 
 #include "core/KPMHelpers.h"
 #include "core/PartitionInfo.h"
+#include "core/StorageExecutionGuard.h"
 
 #include "partition/FileSystem.h"
 #include "partition/PartitionQuery.h"
@@ -40,6 +41,15 @@ using Calamares::Partition::userVisibleFS;
 static Calamares::JobResult
 createZfs( Partition* partition, Device* device )
 {
+    const auto expected = PartitionStorage::captureExecutionIdentity( device );
+    QString probeError;
+    if ( !PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "before ZFS sfdisk operation" ), &probeError ) )
+    {
+        return Calamares::JobResult::error(
+            QCoreApplication::translate( CreatePartitionJob::staticMetaObject.className(), "Cannot verify the target disk" ),
+            probeError );
+    }
+
     const QString input = QStringLiteral( "start=%1 size=%2\n" )
                               .arg( QString::number( partition->firstSector() ),
                                     QString::number( partition->length() ) );
@@ -62,6 +72,16 @@ createZfs( Partition* partition, Device* device )
     }
 
     Calamares::Partition::sync();
+    if ( !PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "after ZFS sfdisk operation" ), &probeError )
+         || !PartitionStorage::matchesExecutionIdentity( device, expected, &probeError ) )
+    {
+        return Calamares::JobResult::error(
+            QCoreApplication::translate( CreatePartitionJob::staticMetaObject.className(), "Cannot verify the target disk" ),
+            QCoreApplication::translate( CreatePartitionJob::staticMetaObject.className(),
+                                         "sfdisk reported a write, but the target disk could not be verified. "
+                                         "The operation will not be retried. " )
+                + probeError );
+    }
 
     // Now we need to do some things that would normally be done by kpmcore
 
@@ -287,7 +307,8 @@ CreatePartitionJob::exec()
 
     return KPMHelpers::execute(
         NewOperation( *m_device, m_partition ),
-        tr( "The installer failed to create partition on disk '%1'.", "@info" ).arg( m_device->name() ) );
+        tr( "The installer failed to create partition on disk '%1'.", "@info" ).arg( m_device->name() ),
+        m_device );
 }
 
 void

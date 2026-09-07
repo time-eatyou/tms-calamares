@@ -10,10 +10,12 @@
  */
 
 #include "core/KPMHelpers.h"
+#include "core/StorageExecutionGuard.h"
 
 #include "core/PartitionInfo.h"
 
 #include "partition/PartitionIterator.h"
+#include "partition/Sync.h"
 #include "utils/Logger.h"
 #include "utils/String.h"
 
@@ -336,6 +338,59 @@ execute( Operation& operation, const QString& failureMessage )
     cWarning() << "KPMcore operation failed. Report:" << Logger::NoQuote << l.join( '\n' );
 
     return Calamares::JobResult::error( failureMessage, l.join( '\n' ) );
+}
+
+Calamares::JobResult
+execute( Operation& operation, const QString& failureMessage, Device* targetDevice )
+{
+    if ( !targetDevice )
+    {
+        return Calamares::JobResult::error( failureMessage, QStringLiteral( "The target device model is null." ) );
+    }
+
+    const auto expected = PartitionStorage::captureExecutionIdentity( targetDevice );
+    if ( expected.deviceNode.isEmpty() || expected.capacity <= 0 || expected.logicalSectors <= 0
+         || expected.logicalSectorSize <= 0 )
+    {
+        return Calamares::JobResult::error( failureMessage, QStringLiteral( "The target device geometry is invalid." ) );
+    }
+
+    QString probeError;
+    if ( !PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "before KPMcore operation" ), &probeError ) )
+    {
+        return Calamares::JobResult::error( failureMessage, probeError );
+    }
+
+    operation.setStatus( Operation::StatusRunning );
+    Report report( nullptr );
+    const bool executed = operation.execute( report );
+    Calamares::Partition::sync();
+
+    QString postProbeError;
+    const bool postProbeOk
+        = PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "after KPMcore operation" ), &postProbeError );
+    QString identityError;
+    const bool identityOk = PartitionStorage::matchesExecutionIdentity( targetDevice, expected, &identityError );
+    cDebug() << "KPMcore operation completed. Report:" << Logger::NoQuote << report.toText();
+
+    if ( !postProbeOk || !identityOk )
+    {
+        const QString detail = QStringLiteral(
+                                   "The storage state could not be independently verified after the operation; no "
+                                   "automatic retry was attempted. %1 %2" )
+                                   .arg( postProbeError, identityError );
+        cWarning() << detail;
+        return Calamares::JobResult::error( failureMessage, detail + QStringLiteral( "\n" ) + report.toText() );
+    }
+    if ( executed )
+    {
+        return Calamares::JobResult::ok();
+    }
+
+    QStringList lines = report.toText().split( '\n' );
+    std::for_each( lines.begin(), lines.end(), []( QString& s ) { Calamares::String::removeLeading( s, '=' ); } );
+    cWarning() << "KPMcore operation failed. Report:" << Logger::NoQuote << lines.join( '\n' );
+    return Calamares::JobResult::error( failureMessage, lines.join( '\n' ) );
 }
 
 

@@ -71,7 +71,8 @@ FormatPartitionJob::exec()
     const auto fsType = m_partition->fileSystem().type();
     auto r = KPMHelpers::execute( CreateFileSystemOperation( *m_device, *m_partition, fsType ),
                                   tr( "The installer failed to format partition %1 on disk '%2'." )
-                                      .arg( m_partition->partitionPath(), m_device->name() ) );
+                                      .arg( m_partition->partitionPath(), m_device->name() ),
+                                  m_device );
     if ( fsType == FileSystem::Xfs && r.succeeded() )
     {
         // We are going to try to set modern timestamps for the filesystem,

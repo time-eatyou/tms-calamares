@@ -16,6 +16,7 @@
 
 #include "partition/FileSystem.h"
 #include "partition/PartitionQuery.h"
+#include "partition/Sync.h"
 #include "utils/Logger.h"
 #include "utils/System.h"
 #include "utils/Units.h"
@@ -29,26 +30,27 @@
 #include <kpmcore/util/report.h>
 
 #include <qcoreapplication.h>
+#include <QFileInfo>
 #include <qregularexpression.h>
 
 using Calamares::Partition::untranslatedFS;
 using Calamares::Partition::userVisibleFS;
 
-/** @brief Create
- *
- * Uses sfdisk to remove @p partition.  This should only be used in cases
- * where using kpmcore to remove the partition would not be appropriate
- *
- */
+/** @brief Create a ZFS partition through the Calamares-owned sfdisk path. */
 static Calamares::JobResult
 createZfs( Partition* partition, Device* device )
 {
-    auto r = Calamares::System::instance()->runCommand(
-        { "sh",
-          "-c",
-          "echo start=" + QString::number( partition->firstSector() ) + " size="
-              + QString::number( partition->length() ) + " | sfdisk --append --force " + partition->devicePath() },
-        std::chrono::seconds( 5 ) );
+    const QString input = QStringLiteral( "start=%1 size=%2\n" )
+                              .arg( QString::number( partition->firstSector() ),
+                                    QString::number( partition->length() ) );
+    const QStringList command { "sfdisk", "--append", "--force", partition->devicePath() };
+    cDebug() << "ZFS sfdisk command:" << Logger::RedactedCommand( command ) << "stdin:" << Logger::NoQuote << input;
+    auto r = Calamares::System::runCommand( Calamares::System::RunLocation::RunInHost,
+                                            command,
+                                            QString(),
+                                            input,
+                                            std::chrono::seconds( 5 ) );
+    cDebug() << "ZFS sfdisk result: exit" << r.getExitCode() << "output:" << Logger::NoQuote << r.getOutput();
     if ( r.getExitCode() != 0 )
     {
         return Calamares::JobResult::error(
@@ -58,6 +60,8 @@ createZfs( Partition* partition, Device* device )
                                          "Failed to create zfs partition with output: "
                                              + r.getOutput().toLocal8Bit() ) );
     }
+
+    Calamares::Partition::sync();
 
     // Now we need to do some things that would normally be done by kpmcore
 
@@ -80,11 +84,23 @@ createZfs( Partition* partition, Device* device )
         }
         partition->setPartitionPath( deviceNode );
     }
+    if ( deviceNode.isEmpty() || !QFileInfo::exists( deviceNode ) )
+    {
+        return Calamares::JobResult::error(
+            QCoreApplication::translate( CreatePartitionJob::staticMetaObject.className(),
+                                         "Partition node did not appear" ),
+            QCoreApplication::translate( CreatePartitionJob::staticMetaObject.className(),
+                                         "sfdisk reported a write, but the expected partition node is missing. "
+                                         "The disk state is not retried automatically." ) );
+    }
     // If it is a gpt device, set the partition UUID
     if ( device->partitionTable()->type() == PartitionTable::gpt && partition->uuid().isEmpty() )
     {
+        const QStringList listCommand { "sfdisk", "--list", "--output", "Device,UUID", partition->devicePath() };
+        cDebug() << "ZFS sfdisk command:" << Logger::RedactedCommand( listCommand );
         r = Calamares::System::instance()->runCommand(
-            { "sfdisk", "--list", "--output", "Device,UUID", partition->devicePath() }, std::chrono::seconds( 5 ) );
+            listCommand, std::chrono::seconds( 5 ) );
+        cDebug() << "ZFS sfdisk result: exit" << r.getExitCode() << "output:" << Logger::NoQuote << r.getOutput();
         if ( r.getExitCode() == 0 )
         {
             QRegularExpression re( deviceNode + QStringLiteral( " +(.+)" ) );

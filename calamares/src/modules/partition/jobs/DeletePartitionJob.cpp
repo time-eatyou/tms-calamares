@@ -13,6 +13,7 @@
 
 #include "core/KPMHelpers.h"
 
+#include "utils/Logger.h"
 #include "utils/System.h"
 
 #include <kpmcore/core/device.h>
@@ -44,9 +45,11 @@ isZfs( Partition* partition )
 static Calamares::JobResult
 removePartition( Partition* partition )
 {
-    auto r = Calamares::System::instance()->runCommand(
-        { "sfdisk", "--delete", "--force", partition->devicePath(), QString::number( partition->number() ) },
-        std::chrono::seconds( 5 ) );
+    const QStringList command { "sfdisk", "--delete", "--force", partition->devicePath(),
+                                QString::number( partition->number() ) };
+    cDebug() << "ZFS sfdisk command:" << Logger::RedactedCommand( command );
+    auto r = Calamares::System::instance()->runCommand( command, std::chrono::seconds( 5 ) );
+    cDebug() << "ZFS sfdisk result: exit" << r.getExitCode() << "output:" << Logger::NoQuote << r.getOutput();
     if ( r.getExitCode() != 0 || r.getOutput().contains( "failed" ) )
     {
         return Calamares::JobResult::error(

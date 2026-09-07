@@ -325,12 +325,15 @@ execute( Operation& operation, const QString& failureMessage )
     Report report( nullptr );
     if ( operation.execute( report ) )
     {
+        cDebug() << "KPMcore operation completed. Report:" << Logger::NoQuote << report.toText();
         return Calamares::JobResult::ok();
     }
 
     // Remove the === lines from the report by trimming them to empty
     QStringList l = report.toText().split( '\n' );
     std::for_each( l.begin(), l.end(), []( QString& s ) { Calamares::String::removeLeading( s, '=' ); } );
+
+    cWarning() << "KPMcore operation failed. Report:" << Logger::NoQuote << l.join( '\n' );
 
     return Calamares::JobResult::error( failureMessage, l.join( '\n' ) );
 }

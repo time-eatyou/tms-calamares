@@ -24,6 +24,11 @@ class DeviceModel : public QAbstractListModel
 {
     Q_OBJECT
 public:
+    enum DataRole
+    {
+        DeviceNodeRole = Qt::UserRole + 1
+    };
+
     DeviceModel( QObject* parent = nullptr );
     ~DeviceModel() override;
 
@@ -39,6 +44,9 @@ public:
     QVariant data( const QModelIndex& index, int role = Qt::DisplayRole ) const override;
 
     Device* deviceForIndex( const QModelIndex& index ) const;
+
+    QModelIndex indexForDeviceNode( const QString& deviceNode ) const;
+    QModelIndex indexForStableIdentity( const QString& identity ) const;
 
     void swapDevice( Device* oldDevice, Device* newDevice );
 

@@ -12,6 +12,7 @@
 
 #include "core/PartitionModel.h"
 #include "core/SizeUtils.h"
+#include "core/DeviceIdentity.h"
 
 #include "utils/Gui.h"
 #include "utils/Logger.h"
@@ -68,6 +69,8 @@ DeviceModel::data( const QModelIndex& index, int role ) const
 
     switch ( role )
     {
+    case DeviceNodeRole:
+        return device->deviceNode();
     case Qt::DisplayRole:
     case Qt::ToolTipRole:
         if ( device->name().isEmpty() )
@@ -112,6 +115,42 @@ DeviceModel::deviceForIndex( const QModelIndex& index ) const
         return nullptr;
     }
     return m_devices.at( row );
+}
+
+QModelIndex
+DeviceModel::indexForDeviceNode( const QString& deviceNode ) const
+{
+    if ( deviceNode.isEmpty() )
+    {
+        return {};
+    }
+
+    for ( int row = 0; row < m_devices.size(); ++row )
+    {
+        if ( m_devices.at( row ) && m_devices.at( row )->deviceNode() == deviceNode )
+        {
+            return index( row, 0 );
+        }
+    }
+    return {};
+}
+
+QModelIndex
+DeviceModel::indexForStableIdentity( const QString& identity ) const
+{
+    if ( identity.isEmpty() )
+    {
+        return {};
+    }
+
+    for ( int row = 0; row < m_devices.size(); ++row )
+    {
+        if ( m_devices.at( row ) && PartitionStorage::stableIdentity( m_devices.at( row ) ) == identity )
+        {
+            return index( row, 0 );
+        }
+    }
+    return {};
 }
 
 void

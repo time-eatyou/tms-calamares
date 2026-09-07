@@ -4,7 +4,7 @@
 _pkgname="calamares"
 pkgname="$_pkgname"
 pkgver=3.4.2
-pkgrel=7
+pkgrel=8
 pkgdesc="Distribution-independent installer framework"
 url="https://codeberg.org/Calamares/calamares"
 license=("GPL-3.0-or-later")
@@ -12,7 +12,12 @@ arch=('i686' 'x86_64')
 
 depends=(
   'kcoreaddons'
-  'kpmcore'
+  'kpmcore>=25.12'
+  'mdadm'
+  'parted'
+  'util-linux'
+  'lvm2'
+  'cryptsetup'
   'libpwquality'
   'qt6-declarative'
   'qt6-svg'

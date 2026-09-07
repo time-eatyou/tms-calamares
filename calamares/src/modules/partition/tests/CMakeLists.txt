@@ -26,6 +26,8 @@ calamares_add_test(
         PartitionJobTests.cpp
         ${PartitionModule_SOURCE_DIR}/core/KPMHelpers.cpp
         ${PartitionModule_SOURCE_DIR}/core/PartitionInfo.cpp
+        ${PartitionModule_SOURCE_DIR}/core/PartitionTablePolicy.cpp
+        ${PartitionModule_SOURCE_DIR}/core/RaidProbe.cpp
         ${PartitionModule_SOURCE_DIR}/jobs/CreatePartitionJob.cpp
         ${PartitionModule_SOURCE_DIR}/jobs/CreatePartitionTableJob.cpp
         ${PartitionModule_SOURCE_DIR}/jobs/DeletePartitionJob.cpp
@@ -37,7 +39,10 @@ calamares_add_test(
 
 calamares_add_test(
     partitionclearmountsjobtest
-    SOURCES ${PartitionModule_SOURCE_DIR}/jobs/ClearMountsJob.cpp ClearMountsJobTests.cpp
+    SOURCES
+        ${PartitionModule_SOURCE_DIR}/jobs/ClearMountsJob.cpp
+        ${PartitionModule_SOURCE_DIR}/core/RaidProbe.cpp
+        ClearMountsJobTests.cpp
     LIBRARIES calamares::kpmcore
     DEFINITIONS ${_partition_defs}
 )
@@ -50,6 +55,7 @@ calamares_add_test(
         ${PartitionModule_SOURCE_DIR}/core/KPMHelpers.cpp
         ${PartitionModule_SOURCE_DIR}/core/PartitionLayout.cpp
         ${PartitionModule_SOURCE_DIR}/core/DeviceModel.cpp
+        ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
     LIBRARIES calamares::kpmcore Calamares::calamaresui
     DEFINITIONS ${_partition_defs}
 )
@@ -62,7 +68,10 @@ calamares_add_test(
 
 calamares_add_test(
     partitiondevicestest
-    SOURCES DevicesTests.cpp ${PartitionModule_SOURCE_DIR}/core/DeviceList.cpp
+    SOURCES
+        DevicesTests.cpp
+        ${PartitionModule_SOURCE_DIR}/core/DeviceList.cpp
+        ${PartitionModule_SOURCE_DIR}/core/RaidProbe.cpp
     LIBRARIES calamares::kpmcore
     DEFINITIONS ${_partition_defs}
 )
@@ -73,8 +82,26 @@ calamares_add_test(
         ConfigTests.cpp
         ${PartitionModule_basic_SRC}
         ${PartitionModule_SOURCE_DIR}/core/DeviceModel.cpp
+        ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
         ${PartitionModule_SOURCE_DIR}/Config.cpp
     LIBRARIES calamares::kpmcore Calamares::calamaresui
     DEFINITIONS
         ${_partition_defs}
+)
+
+calamares_add_test(
+    partitiontablepolicytest
+    SOURCES
+        PartitionTablePolicyTests.cpp
+        ${PartitionModule_SOURCE_DIR}/core/PartitionTablePolicy.cpp
+    LIBRARIES calamares::kpmcore
+    DEFINITIONS ${_partition_defs}
+)
+
+calamares_add_test(
+    raidprobetest
+    SOURCES
+        RaidProbeTests.cpp
+        ${PartitionModule_SOURCE_DIR}/core/RaidProbe.cpp
+    DEFINITIONS ${_partition_defs}
 )

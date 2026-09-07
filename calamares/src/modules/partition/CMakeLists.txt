@@ -58,6 +58,7 @@ if(KPMcore_FOUND)
             core/BootLoaderModel.cpp
             core/ColorUtils.cpp
             core/DeviceList.cpp
+            core/DeviceIdentity.cpp
             core/DeviceModel.cpp
             core/KPMHelpers.cpp
             core/DirFSRestrictLayout.cpp
@@ -67,7 +68,9 @@ if(KPMcore_FOUND)
             core/PartitionInfo.cpp
             core/PartitionLayout.cpp
             core/PartitionModel.cpp
+            core/PartitionTablePolicy.cpp
             core/PartUtils.cpp
+            core/RaidProbe.cpp
             gui/BootInfoWidget.cpp
             gui/ChoicePage.cpp
             gui/CreatePartitionDialog.cpp

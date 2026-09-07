@@ -11,6 +11,9 @@
 #include "DeviceList.h"
 
 #include "partition/PartitionIterator.h"
+#include "core/RaidProbe.h"
+#include "GlobalStorage.h"
+#include "JobQueue.h"
 #include "utils/Logger.h"
 #include "utils/System.h"
 
@@ -18,6 +21,7 @@
 #include <kpmcore/backend/corebackendmanager.h>
 #include <kpmcore/core/device.h>
 #include <kpmcore/core/partition.h>
+#include <kpmcore/core/softwareraid.h>
 
 #include <QProcess>
 
@@ -109,6 +113,22 @@ operator<<( QDebug& s, QList< Device* >::iterator& it )
     return s;
 }
 
+static bool
+isProtectedRaidMember( const QString& deviceNode )
+{
+    if ( SoftwareRAID::isRaidMember( deviceNode ) )
+    {
+        return true;
+    }
+
+    auto* queue = Calamares::JobQueue::instance();
+    if ( !queue || !queue->globalStorage() )
+    {
+        return false;
+    }
+    return PartitionRaid::isSnapshotMember( queue->globalStorage()->value( "storageRaidSnapshot" ).toList(), deviceNode );
+}
+
 using DeviceList = QList< Device* >;
 
 static inline DeviceList::iterator
@@ -178,6 +198,11 @@ getDevices( DeviceType which )
         else if ( ( *it )->type() == Device::Type::LVM_Device )
         {
             cDebug() << Logger::SubEntry << "Removing LVM volume group" << it;
+            it = removeInAllModes( devices, it );
+        }
+        else if ( isProtectedRaidMember( ( *it )->deviceNode() ) )
+        {
+            cDebug() << Logger::SubEntry << "Removing software RAID member from ordinary device choices" << it;
             it = removeInAllModes( devices, it );
         }
         else if ( writableOnly && hasRootPartition( *it ) )

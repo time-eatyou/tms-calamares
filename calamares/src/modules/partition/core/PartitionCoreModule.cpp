@@ -21,6 +21,8 @@
 #include "core/PartUtils.h"
 #include "core/PartitionInfo.h"
 #include "core/PartitionModel.h"
+#include "core/PartitionTablePolicy.h"
+#include "core/RaidProbe.h"
 #include "jobs/AutoMountManagementJob.h"
 #include "jobs/ChangeFilesystemLabelJob.h"
 #include "jobs/ClearMountsJob.h"
@@ -40,9 +42,13 @@
 #ifdef DEBUG_PARTITION_BAIL_OUT
 #include "JobExample.h"
 #endif
+#include "GlobalStorage.h"
+#include "JobQueue.h"
 #include "partition/PartitionIterator.h"
 #include "partition/PartitionQuery.h"
+#include "partition/Sync.h"
 #include "utils/Logger.h"
+#include "utils/System.h"
 #include "utils/Traits.h"
 #include "utils/Variant.h"
 
@@ -52,6 +58,7 @@
 #include <kpmcore/core/device.h>
 #include <kpmcore/core/lvmdevice.h>
 #include <kpmcore/core/partition.h>
+#include <kpmcore/core/softwareraid.h>
 #include <kpmcore/core/volumemanagerdevice.h>
 #include <kpmcore/fs/filesystemfactory.h>
 #include <kpmcore/fs/luks.h>
@@ -59,13 +66,187 @@
 
 // Qt
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QFutureWatcher>
+#include <QVariantMap>
 #include <QStandardItemModel>
 #include <QtConcurrent/QtConcurrent>
 
 using Calamares::Partition::isPartitionFreeSpace;
 using Calamares::Partition::isPartitionNew;
 using Calamares::Partition::PartitionIterator;
+
+static QString
+unescapeProcPath( QString path )
+{
+    return path.replace( QStringLiteral( "\\040" ), QStringLiteral( " " ) )
+        .replace( QStringLiteral( "\\011" ), QStringLiteral( "\t" ) )
+        .replace( QStringLiteral( "\\134" ), QStringLiteral( "\\" ) );
+}
+
+static bool
+raidMemberIsActive( const QString& path )
+{
+    QFile mounts( QStringLiteral( "/proc/self/mounts" ) );
+    if ( mounts.open( QIODevice::ReadOnly | QIODevice::Text ) )
+    {
+        while ( !mounts.atEnd() )
+        {
+            const QStringList fields = QString::fromLocal8Bit( mounts.readLine() ).simplified().split( ' ' );
+            if ( !fields.isEmpty() && unescapeProcPath( fields.first() ) == path )
+            {
+                return true;
+            }
+        }
+    }
+
+    QFile swaps( QStringLiteral( "/proc/swaps" ) );
+    if ( swaps.open( QIODevice::ReadOnly | QIODevice::Text ) )
+    {
+        (void)swaps.readLine();
+        while ( !swaps.atEnd() )
+        {
+            const QStringList fields = QString::fromLocal8Bit( swaps.readLine() ).simplified().split( ' ' );
+            if ( !fields.isEmpty() && fields.first() == path )
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static QStringList
+raidMemberHolders( const QString& path )
+{
+    const QString name = QFileInfo( path ).fileName();
+    const QDir holders( QStringLiteral( "/sys/class/block/%1/holders" ).arg( name ) );
+    return holders.exists() ? holders.entryList( QDir::Dirs | QDir::NoDotAndDotDot ) : QStringList();
+}
+
+static QVariantMap
+raidAssemblyRecord( const PartitionRaid::ArrayInfo& array, const QString& reason )
+{
+    QVariantMap record;
+    record.insert( QStringLiteral( "devicePath" ), array.devicePath );
+    record.insert( QStringLiteral( "uuid" ), array.uuid );
+    record.insert( QStringLiteral( "level" ), array.level );
+    record.insert( QStringLiteral( "metadata" ), array.metadata );
+    record.insert( QStringLiteral( "members" ), array.members );
+    record.insert( QStringLiteral( "reason" ), reason );
+    return record;
+}
+
+static QVariantList
+assembleReadOnlyRaidCandidates( const QList< PartitionRaid::ArrayInfo >& arrays )
+{
+    QVariantList assembled;
+    QVariantList failures;
+    for ( const auto& array : arrays )
+    {
+        QString reason;
+        if ( !PartitionRaid::isReadOnlyAssemblyCandidate( array, &reason ) )
+        {
+            cDebug() << "Skipping software RAID assembly candidate" << array.devicePath << ":" << reason;
+            continue;
+        }
+
+        QStringList busy;
+        for ( const QString& member : array.members )
+        {
+            if ( raidMemberIsActive( member ) )
+            {
+                busy.append( QStringLiteral( "%1 is mounted or used as swap" ).arg( member ) );
+            }
+            const QStringList holders = raidMemberHolders( member );
+            if ( !holders.isEmpty() )
+            {
+                busy.append( QStringLiteral( "%1 has holders: %2" ).arg( member, holders.join( ", " ) ) );
+            }
+        }
+        if ( !busy.isEmpty() )
+        {
+            failures.append( raidAssemblyRecord( array, busy.join( "; " ) ) );
+            cWarning() << "Skipping software RAID assembly because members are in use:" << busy;
+            continue;
+        }
+
+        QStringList command { "mdadm", "--assemble", "--readonly", "--run", "--uuid", array.uuid,
+                              array.devicePath };
+        command += array.members;
+        cDebug() << "Software RAID controlled read-only assembly command:" << Logger::RedactedCommand( command );
+        const auto result = Calamares::System::runCommand( command, std::chrono::seconds( 30 ) );
+        cDebug() << "Software RAID controlled read-only assembly result: exit" << result.getExitCode() << "output:\n"
+                 << Logger::NoQuote << result.getOutput();
+        if ( result.getExitCode() == 0 )
+        {
+            assembled.append( raidAssemblyRecord( array, QStringLiteral( "assembled read-only by installer" ) ) );
+        }
+        else
+        {
+            failures.append( raidAssemblyRecord( array,
+                                                 QStringLiteral( "mdadm assembly failed with exit %1: %2" )
+                                                     .arg( result.getExitCode() )
+                                                     .arg( result.getOutput() ) ) );
+        }
+    }
+
+    if ( !assembled.isEmpty() )
+    {
+        Calamares::Partition::sync();
+    }
+    if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->globalStorage() )
+    {
+        queue->globalStorage()->insert( "storageRaidAssembled", assembled );
+        queue->globalStorage()->insert( "storageRaidAssemblyFailures", failures );
+    }
+    return assembled;
+}
+
+static void
+recordSoftwareRaidProbe()
+{
+    const auto mdstat = Calamares::System::runCommand( { "cat", "/proc/mdstat" }, std::chrono::seconds( 5 ) );
+    cDebug() << "Software RAID read-only probe: /proc/mdstat exit" << mdstat.getExitCode() << "output:\n"
+             << Logger::NoQuote << mdstat.getOutput();
+
+    const auto metadata = Calamares::System::runCommand(
+        { "mdadm", "--examine", "--brief", "--scan", "--config=partitions" }, std::chrono::seconds( 30 ) );
+    cDebug() << "Software RAID read-only probe: mdadm --examine --brief --scan --config=partitions exit"
+             << metadata.getExitCode()
+             << "output:\n" << Logger::NoQuote << metadata.getOutput();
+    if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->globalStorage() )
+    {
+        auto* gs = queue->globalStorage();
+        gs->insert( "storageRaidMetadata", metadata.getOutput() );
+        gs->insert( "storageRaidStatus", mdstat.getOutput() );
+
+        auto status = PartitionRaid::parseMdstat( mdstat.getOutput() );
+        auto metadataSnapshot = PartitionRaid::parseMdadmScan( metadata.getOutput() );
+        auto snapshot = PartitionRaid::mergeSnapshots( status, metadataSnapshot );
+        assembleReadOnlyRaidCandidates( snapshot );
+
+        if ( !queue->globalStorage()->value( "storageRaidAssembled" ).toList().isEmpty() )
+        {
+            const auto refreshedStatus
+                = Calamares::System::runCommand( { "cat", "/proc/mdstat" }, std::chrono::seconds( 5 ) );
+            const auto refreshedMetadata = Calamares::System::runCommand(
+                { "mdadm", "--examine", "--brief", "--scan", "--config=partitions" }, std::chrono::seconds( 30 ) );
+            status = PartitionRaid::parseMdstat( refreshedStatus.getOutput() );
+            metadataSnapshot = PartitionRaid::parseMdadmScan( refreshedMetadata.getOutput() );
+            snapshot = PartitionRaid::mergeSnapshots( status, metadataSnapshot );
+        }
+        for ( const auto& array : snapshot )
+        {
+            cDebug() << "Software RAID snapshot:" << array.devicePath << "level" << array.level << "metadata"
+                     << array.metadata << "state" << PartitionRaid::stateName( array.state ) << "uuid" << array.uuid
+                     << "members" << array.members << "supported native RAID1" << array.supportedNativeRaid1
+                     << "reason" << array.supportReason;
+        }
+        gs->insert( "storageRaidSnapshot", PartitionRaid::toVariantList( snapshot ) );
+    }
+}
 
 PartitionCoreModule::RefreshHelper::RefreshHelper( PartitionCoreModule* module )
     : m_module( module )
@@ -266,6 +447,7 @@ void
 PartitionCoreModule::doInit()
 {
     FileSystemFactory::init();
+    recordSoftwareRaidProbe();
 
     using DeviceList = QList< Device* >;
     DeviceList devices = PartUtils::getDevices( PartUtils::DeviceType::WritableOnly );
@@ -396,19 +578,50 @@ PartitionCoreModule::immutableDeviceCopy( const Device* device )
 }
 
 
-void
+bool
 PartitionCoreModule::createPartitionTable( Device* device, PartitionTable::TableType type )
 {
     auto* deviceInfo = infoForDevice( device );
-    if ( deviceInfo )
+    if ( !deviceInfo || !device )
     {
-        // Creating a partition table wipes all the disk, so there is no need to
-        // keep previous changes
-        deviceInfo->forgetChanges();
-
-        OperationHelper helper( partitionModelForDevice( device ), this );
-        deviceInfo->makeJob< CreatePartitionTableJob >( type );
+        cError() << "Cannot create a partition table for an unknown device.";
+        return false;
     }
+
+    const bool knownRaidMember = PartitionRaid::isSnapshotMember(
+        Calamares::JobQueue::instance() && Calamares::JobQueue::instance()->globalStorage()
+            ? Calamares::JobQueue::instance()->globalStorage()->value( "storageRaidSnapshot" ).toList()
+            : QVariantList(),
+        device->deviceNode() );
+    if ( device->type() == Device::Type::SoftwareRAID_Device || device->type() == Device::Type::FakeRAID_Device
+         || SoftwareRAID::isRaidMember( device->deviceNode() ) || knownRaidMember )
+    {
+        cError() << "Refusing ordinary partition-table creation on RAID device" << device->deviceNode();
+        return false;
+    }
+
+    const auto firmware = !QDir( QStringLiteral( "/sys/firmware" ) ).exists()
+        ? PartitionTablePolicy::FirmwareMode::Unknown
+        : ( PartUtils::isEfiSystem() ? PartitionTablePolicy::FirmwareMode::Uefi
+                                     : PartitionTablePolicy::FirmwareMode::Bios );
+    const auto decision = PartitionTablePolicy::decide( device->capacity(),
+                                                        device->totalLogical(),
+                                                        device->logicalSize(),
+                                                        firmware,
+                                                        type );
+    if ( !decision.valid )
+    {
+        cError() << "Refusing partition-table creation on" << device->deviceNode() << ":" << decision.error;
+        return false;
+    }
+
+    // Creating a partition table wipes all the disk, so there is no need to
+    // keep previous changes.
+    deviceInfo->forgetChanges();
+
+    OperationHelper helper( partitionModelForDevice( device ), this );
+    deviceInfo->makeJob< CreatePartitionTableJob >( type );
+    return true;
 }
 
 void

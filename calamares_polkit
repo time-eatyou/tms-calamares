@@ -36,10 +36,16 @@ if [ "$NETWORK_STATUS" == "online" ]; then
     echo "网络在线，尝试更新 Calamares..."
     # 检查 pacman 是否存在，虽然在 Arch 系系统中通常都有
     if command -v pacman &> /dev/null; then
-        if sudo pacman -Sy --noconfirm tms-calamares-config; then
+        if sudo pacman -Sy --noconfirm calamares; then
             echo "Calamares 更新成功或已是最新版本。"
         else
             echo "Calamares 更新失败。可能会使用旧版本启动。"
+        fi
+
+        if sudo pacman -Sy --noconfirm tms-calamares-config; then
+            echo "tms-calamares-config 更新成功或已是最新版本。"
+        else
+            echo "tms-calamares-config 更新失败。可能会使用旧版本启动。"
         fi
     else
         echo "未找到 pacman 包管理器，无法更新 Calamares。"

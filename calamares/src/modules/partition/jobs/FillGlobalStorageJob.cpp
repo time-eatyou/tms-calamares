@@ -290,6 +290,28 @@ FillGlobalStorageJob::prettyDescription() const
         }
     }
 
+    if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->globalStorage() )
+    {
+        const QVariantList raidSnapshot = queue->globalStorage()->value( "storageRaidSnapshot" ).toList();
+        for ( const QVariant& entry : raidSnapshot )
+        {
+            const QVariantMap array = entry.toMap();
+            const QString path = array.value( "devicePath" ).toString();
+            if ( path.isEmpty() )
+            {
+                continue;
+            }
+            lines.append( tr( "Use software RAID <strong>%1</strong> (level %2, metadata %3, state %4) with members "
+                              "<strong>%5</strong>",
+                              "@info" )
+                              .arg( path )
+                              .arg( array.value( "level" ).toString() )
+                              .arg( array.value( "metadata" ).toString() )
+                              .arg( array.value( "state" ).toString() )
+                              .arg( array.value( "members" ).toStringList().join( ", " ) ) );
+        }
+    }
+
     QVariant bootloaderMap = createBootLoaderMap();
     if ( !m_bootLoaderPath.isEmpty() )
     {

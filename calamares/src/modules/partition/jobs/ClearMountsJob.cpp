@@ -12,7 +12,10 @@
 #include "ClearMountsJob.h"
 
 #include "core/PartitionInfo.h"
+#include "core/RaidProbe.h"
 
+#include "GlobalStorage.h"
+#include "JobQueue.h"
 #include "partition/PartitionIterator.h"
 #include "partition/Sync.h"
 #include "utils/Logger.h"
@@ -21,11 +24,15 @@
 // KPMcore
 #include <kpmcore/core/device.h>
 #include <kpmcore/core/partition.h>
+#include <kpmcore/core/softwareraid.h>
 #include <kpmcore/util/report.h>
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QProcess>
+#include <QTextStream>
 #include <QStringList>
 
 using Calamares::Partition::PartitionIterator;
@@ -47,6 +54,22 @@ getPartitionsForDevice( const QString& deviceName )
 {
     QStringList partitions;
 
+    // A plain string prefix incorrectly treats e.g. sdaa1 as a partition of
+    // sda. Prefer the kernel block-device hierarchy, which also handles
+    // nvme0n1p1 and mmcblk0p1 correctly.
+    const QDir sysfsDevice( QStringLiteral( "/sys/class/block/%1" ).arg( deviceName ) );
+    if ( sysfsDevice.exists() )
+    {
+        for ( const QString& child : sysfsDevice.entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
+        {
+            if ( QFile::exists( sysfsDevice.filePath( child + QStringLiteral( "/partition" ) ) ) )
+            {
+                partitions.append( QStringLiteral( "/dev/" ) + child );
+            }
+        }
+        return partitions;
+    }
+
     QFile dev_partitions( "/proc/partitions" );
     if ( dev_partitions.open( QFile::ReadOnly ) )
     {
@@ -58,10 +81,17 @@ getPartitionsForDevice( const QString& deviceName )
             // The fourth column (index from 0, so index 3) is the name of the device;
             // keep it if it is followed by something.
             QStringList columns = in.readLine().split( ' ', SplitSkipEmptyParts );
-            if ( ( columns.count() >= 4 ) && ( columns[ 3 ].startsWith( deviceName ) )
-                 && ( columns[ 3 ] != deviceName ) )
+            if ( columns.count() >= 4 )
             {
-                partitions.append( QStringLiteral( "/dev/" ) + columns[ 3 ] );
+                const QString candidate = columns[ 3 ];
+                const QString suffix = candidate.startsWith( deviceName ) ? candidate.mid( deviceName.size() ) : QString();
+                const bool numericPartition = !suffix.isEmpty() && suffix.front().isDigit();
+                const bool nvmeLikePartition
+                    = suffix.size() > 1 && suffix.front() == QLatin1Char( 'p' ) && suffix.at( 1 ).isDigit();
+                if ( numericPartition || nvmeLikePartition )
+                {
+                    partitions.append( QStringLiteral( "/dev/" ) + candidate );
+                }
             }
         }
     }
@@ -71,160 +101,6 @@ getPartitionsForDevice( const QString& deviceName )
     }
 
     return partitions;
-}
-
-STATICTEST QStringList
-getSwapsForDevice( const QString& deviceName )
-{
-    QProcess process;
-
-    // Build a list of partitions of type 82 (Linux swap / Solaris).
-    // We then need to clear them just in case they contain something resumable from a
-    // previous suspend-to-disk.
-    QStringList swapPartitions;
-    process.start( "sfdisk", { "-d", deviceName } );
-    process.waitForFinished();
-    // Sample output:
-    //    % sudo sfdisk -d /dev/sda
-    //    label: dos
-    //    label-id: 0x000ced89
-    //    device: /dev/sda
-    //    unit: sectors
-
-    //    /dev/sda1 : start=          63, size=    29329345, type=83, bootable
-    //    /dev/sda2 : start=    29331456, size=     2125824, type=82
-
-    swapPartitions = QString::fromLocal8Bit( process.readAllStandardOutput() ).split( '\n' );
-    swapPartitions = swapPartitions.filter( "type=82" );
-    for ( QStringList::iterator it = swapPartitions.begin(); it != swapPartitions.end(); ++it )
-    {
-        *it = ( *it ).simplified().split( ' ' ).first();
-    }
-
-    return swapPartitions;
-}
-
-static inline bool
-isSpecial( const QString& baseName )
-{
-    // Fedora live images use /dev/mapper/live-* internally. We must not
-    // unmount those devices, because they are used by the live image and
-    // because we need /dev/mapper/live-base in the unpackfs module.
-    const bool specialForFedora = baseName.startsWith( "live-" );
-
-    // Exclude /dev/mapper/control
-    const bool specialMapperControl = baseName == "control";
-
-    // When ventoy is used, ventoy uses the /dev/mapper/ventoy device. We
-    // must not unmount this device, because it is used by the live image
-    // and because we need /dev/mapper/ventoy in the unpackfs module.
-    const bool specialVentoy = baseName == "ventoy";
-
-    return specialForFedora || specialMapperControl || specialVentoy;
-}
-
-static inline bool
-matchesExceptions( const QStringList& mapperExceptions, const QString& basename )
-{
-    for ( const auto& e : mapperExceptions )
-    {
-        if ( basename == e )
-        {
-            return true;
-        }
-        if ( e.endsWith( '*' ) && basename.startsWith( e.left( e.length() - 1 ) ) )
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-/** @brief Returns a list of unneeded crypto devices
- *
- * These are the crypto devices to unmount and close; some are "needed"
- * for system operation: on Fedora, the live- mappers are special.
- * Some other devices are special, too, so those do not end up in
- * the list.
- */
-STATICTEST QStringList
-getCryptoDevices( const QStringList& mapperExceptions )
-{
-    QDir mapperDir( "/dev/mapper" );
-    const QFileInfoList fiList = mapperDir.entryInfoList( QDir::Files );
-    QStringList list;
-    for ( const QFileInfo& fi : fiList )
-    {
-        QString baseName = fi.baseName();
-        if ( isSpecial( baseName ) || matchesExceptions( mapperExceptions, baseName ) )
-        {
-            continue;
-        }
-        list.append( fi.absoluteFilePath() );
-    }
-    return list;
-}
-
-STATICTEST QStringList
-getLVMVolumes()
-{
-    QProcess process;
-
-    // First we umount all LVM logical volumes we can find
-    process.start( "lvscan", { "-a" } );
-    process.waitForFinished();
-    if ( process.exitCode() == 0 )  //means LVM2 tools are installed
-    {
-        QStringList lvscanLines = QString::fromLocal8Bit( process.readAllStandardOutput() ).split( '\n' );
-        // Get the second column (`value(1)`) sinec that is the device name,
-        // remove quoting.
-        std::transform( lvscanLines.begin(),
-                        lvscanLines.end(),
-                        lvscanLines.begin(),
-                        []( const QString& lvscanLine )
-                        { return lvscanLine.simplified().split( ' ' ).value( 1 ).replace( '\'', "" ); } );
-        return lvscanLines;
-    }
-    else
-    {
-        cWarning() << "this system does not seem to have LVM2 tools.";
-    }
-    return QStringList();
-}
-STATICTEST QStringList
-getPVGroups( const QString& deviceName )
-{
-    QProcess process;
-    // Then we go looking for volume groups that use this device for physical volumes
-    process.start( "pvdisplay", { "-C", "--noheadings" } );
-    process.waitForFinished();
-    if ( process.exitCode() == 0 )  //means LVM2 tools are installed
-    {
-        QString pvdisplayOutput = process.readAllStandardOutput();
-        if ( !pvdisplayOutput.simplified().isEmpty() )  //means there is at least one LVM PV
-        {
-            QSet< QString > vgSet;
-
-            const QStringList pvdisplayLines = pvdisplayOutput.split( '\n' );
-            for ( const QString& pvdisplayLine : pvdisplayLines )
-            {
-                QString pvPath = pvdisplayLine.simplified().split( ' ' ).value( 0 );
-                QString vgName = pvdisplayLine.simplified().split( ' ' ).value( 1 );
-                if ( !pvPath.contains( deviceName ) )
-                {
-                    continue;
-                }
-
-                vgSet.insert( vgName );
-            }
-            return QStringList { vgSet.cbegin(), vgSet.cend() };
-        }
-    }
-    else
-    {
-        cWarning() << "this system does not seem to have LVM2 tools.";
-    }
-    return QStringList();
 }
 
 /*
@@ -276,92 +152,142 @@ operator<<( QDebug& s, const MessageAndPath& m )
 }
 
 
-///@brief Returns a debug-string if @p partPath could be unmounted
-STATICTEST MessageAndPath
-tryUmount( const QString& partPath )
+struct ProcessResult
+{
+    bool started = false;
+    bool timedOut = false;
+    int exitCode = -1;
+    QString standardOutput;
+    QString standardError;
+};
+
+static ProcessResult
+runReleaseCommand( const QString& program, const QStringList& arguments )
 {
     QProcess process;
-    process.start( "umount", { partPath } );
-    process.waitForFinished();
-    if ( process.exitCode() == 0 )
+    process.setProgram( program );
+    process.setArguments( arguments );
+    cDebug() << "ClearMountsJob command:" << program << arguments;
+    process.start();
+
+    ProcessResult result;
+    result.started = process.waitForStarted( 1000 );
+    if ( !result.started )
+    {
+        result.standardError = process.errorString();
+        cWarning() << "ClearMountsJob failed to start" << program << result.standardError;
+        return result;
+    }
+    if ( !process.waitForFinished( 30000 ) )
+    {
+        result.timedOut = true;
+        process.kill();
+        process.waitForFinished( 1000 );
+    }
+    result.exitCode = process.exitCode();
+    result.standardOutput = QString::fromLocal8Bit( process.readAllStandardOutput() ).trimmed();
+    result.standardError = QString::fromLocal8Bit( process.readAllStandardError() ).trimmed();
+    cDebug() << "ClearMountsJob result:" << program << "exit" << result.exitCode << "stdout"
+             << Logger::NoQuote << result.standardOutput << "stderr" << Logger::NoQuote << result.standardError;
+    return result;
+}
+
+static QString
+unescapeMountPath( QString path )
+{
+    return path.replace( QStringLiteral( "\\040" ), QStringLiteral( " " ) )
+        .replace( QStringLiteral( "\\011" ), QStringLiteral( "\t" ) )
+        .replace( QStringLiteral( "\\134" ), QStringLiteral( "\\" ) );
+}
+
+static bool
+sameDevicePath( const QString& left, const QString& right )
+{
+    if ( left == right )
+    {
+        return true;
+    }
+    const QString leftCanonical = QFileInfo( left ).canonicalFilePath();
+    const QString rightCanonical = QFileInfo( right ).canonicalFilePath();
+    return !leftCanonical.isEmpty() && leftCanonical == rightCanonical;
+}
+
+static bool
+isPathActive( const QString& path )
+{
+    QFile mounts( QStringLiteral( "/proc/self/mounts" ) );
+    if ( mounts.open( QIODevice::ReadOnly | QIODevice::Text ) )
+    {
+        while ( !mounts.atEnd() )
+        {
+            const QStringList fields = QString::fromLocal8Bit( mounts.readLine() ).simplified().split( ' ' );
+            if ( !fields.isEmpty() && sameDevicePath( unescapeMountPath( fields.first() ), path ) )
+            {
+                return true;
+            }
+        }
+    }
+
+    QFile swaps( QStringLiteral( "/proc/swaps" ) );
+    if ( swaps.open( QIODevice::ReadOnly | QIODevice::Text ) )
+    {
+        (void)swaps.readLine();
+        while ( !swaps.atEnd() )
+        {
+            const QStringList fields = QString::fromLocal8Bit( swaps.readLine() ).simplified().split( ' ' );
+            if ( !fields.isEmpty() && sameDevicePath( fields.first(), path ) )
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static QStringList
+holdersForDevice( const QString& path )
+{
+    QFileInfo info( path );
+    QString deviceName = info.fileName();
+    if ( info.isSymLink() )
+    {
+        deviceName = QFileInfo( info.symLinkTarget() ).fileName();
+    }
+    const QDir holders( QStringLiteral( "/sys/class/block/%1/holders" ).arg( deviceName ) );
+    if ( !holders.exists() )
+    {
+        return {};
+    }
+    return holders.entryList( QDir::Dirs | QDir::NoDotAndDotDot );
+}
+
+///@brief Returns a debug-string if @p partPath could be unmounted or have swap disabled
+STATICTEST MessageAndPath
+tryUmountDetailed( const QString& partPath, QString* failure )
+{
+    const ProcessResult umount = runReleaseCommand( QStringLiteral( "umount" ), { partPath } );
+    if ( umount.started && !umount.timedOut && umount.exitCode == 0 )
     {
         return { QT_TRANSLATE_NOOP( "ClearMountsJob", "Successfully unmounted %1." ), partPath };
     }
 
-    process.start( "swapoff", { partPath } );
-    process.waitForFinished();
-    if ( process.exitCode() == 0 )
+    const ProcessResult swapoff = runReleaseCommand( QStringLiteral( "swapoff" ), { partPath } );
+    if ( swapoff.started && !swapoff.timedOut && swapoff.exitCode == 0 )
     {
         return { QT_TRANSLATE_NOOP( "ClearMountsJob", "Successfully disabled swap %1." ), partPath };
     }
 
+    if ( failure )
+    {
+        *failure = QStringLiteral( "%1: umount exit %2 (%3), swapoff exit %4 (%5)%6" )
+                       .arg( partPath )
+                       .arg( umount.exitCode )
+                       .arg( umount.standardError )
+                       .arg( swapoff.exitCode )
+                       .arg( swapoff.standardError )
+                       .arg( umount.timedOut || swapoff.timedOut ? QStringLiteral( "; timed out" ) : QString() );
+    }
     return {};
-}
-
-///@brief Returns a debug-string if @p partPath was swap and could be cleared
-STATICTEST MessageAndPath
-tryClearSwap( const QString& partPath )
-{
-    QProcess process;
-    process.start( "blkid", { "-s", "UUID", "-o", "value", partPath } );
-    process.waitForFinished();
-    QString swapPartUuid = QString::fromLocal8Bit( process.readAllStandardOutput() ).simplified();
-    if ( process.exitCode() != 0 || swapPartUuid.isEmpty() )
-    {
-        return {};
-    }
-
-    process.start( "mkswap", { "-U", swapPartUuid, partPath } );
-    process.waitForFinished();
-    if ( process.exitCode() != 0 )
-    {
-        return {};
-    }
-
-    return { QT_TRANSLATE_NOOP( "ClearMountsJob", "Successfully cleared swap %1." ), partPath };
-}
-
-///@brief Returns a debug-string if @p mapperPath could be closed
-STATICTEST MessageAndPath
-tryCryptoClose( const QString& mapperPath )
-{
-    /* ignored */ tryUmount( mapperPath );
-
-    QProcess process;
-    process.start( "cryptsetup", { "close", mapperPath } );
-    process.waitForFinished();
-    if ( process.exitCode() == 0 )
-    {
-        return { QT_TRANSLATE_NOOP( "ClearMountsJob", "Successfully closed mapper device %1." ), mapperPath };
-    }
-
-    return {};
-}
-
-STATICTEST MessageAndPath
-tryVGDisable( const QString& vgName )
-{
-    QProcess vgProcess;
-    vgProcess.start( "vgchange", { "-an", vgName } );
-    vgProcess.waitForFinished();
-    return ( vgProcess.exitCode() == 0 )
-        ? MessageAndPath { QT_TRANSLATE_NOOP( "ClearMountsJob", "Successfully disabled volume group %1." ), vgName }
-        : MessageAndPath {};
-}
-
-///@brief Apply @p f to all the @p paths, appending successes to @p news
-template < typename F >
-void
-apply( const QStringList& paths, F f, QList< MessageAndPath >& news )
-{
-    for ( const QString& p : std::as_const( paths ) )
-    {
-        auto n = f( p );
-        if ( !n.isEmpty() )
-        {
-            news.append( n );
-        }
-    }
 }
 
 STATICTEST QStringList
@@ -377,7 +303,7 @@ stringify( const QList< MessageAndPath >& news )
 
 ClearMountsJob::ClearMountsJob( Device* device )
     : Calamares::Job()
-    , m_deviceNode( device->deviceNode() )
+    , m_deviceNode( device ? device->deviceNode() : QString() )
 {
 }
 
@@ -396,17 +322,114 @@ ClearMountsJob::prettyStatusMessage() const
 Calamares::JobResult
 ClearMountsJob::exec()
 {
-    const QString deviceName = m_deviceNode.split( '/' ).last();
-    Calamares::Partition::Syncer s;
+    if ( m_deviceNode.isEmpty() )
+    {
+        return Calamares::JobResult::error( tr( "Cannot clear mounts: the target device has no device path." ) );
+    }
+
+    // A member disk is owned by the array.  Stopping or rewriting it here can
+    // corrupt the array, so the ordinary partitioning path must never touch it.
+    const bool knownRaidMember = Calamares::JobQueue::instance() && Calamares::JobQueue::instance()->globalStorage()
+        ? PartitionRaid::isSnapshotMember(
+            Calamares::JobQueue::instance()->globalStorage()->value( "storageRaidSnapshot" ).toList(), m_deviceNode )
+        : false;
+    if ( SoftwareRAID::isRaidMember( m_deviceNode ) || SoftwareRAID::isRaidPath( m_deviceNode ) || knownRaidMember )
+    {
+        const QString detail = QStringLiteral( "Refusing to release or write RAID device %1 in the ordinary "
+                                                "partitioning cleanup path." )
+                                   .arg( m_deviceNode );
+        cWarning() << detail;
+        return Calamares::JobResult::error( tr( "Storage device is in use by software RAID." ), detail );
+    }
+
+    Q_UNUSED( m_mapperExceptions );
+    const QString deviceName = QFileInfo( m_deviceNode ).fileName();
+    QStringList candidates = getPartitionsForDevice( deviceName );
+    candidates.prepend( m_deviceNode );
+    candidates.removeDuplicates();
+
+    QStringList initialHolderFailures;
+    for ( const QString& path : std::as_const( candidates ) )
+    {
+        const QStringList holders = holdersForDevice( path );
+        if ( !holders.isEmpty() )
+        {
+            initialHolderFailures.append( QStringLiteral( "%1 has kernel holders: %2." )
+                                              .arg( path, holders.join( QStringLiteral( ", " ) ) ) );
+        }
+    }
+    if ( !initialHolderFailures.isEmpty() )
+    {
+        const QString detail = initialHolderFailures.join( "\n" );
+        cWarning() << "ClearMountsJob blocked before release:" << Logger::DebugList( initialHolderFailures );
+        return Calamares::JobResult::error( tr( "Storage device is still in use." ), detail );
+    }
+
     QList< MessageAndPath > goodNews;
+    QStringList failures;
 
-    apply( getCryptoDevices( m_mapperExceptions ), tryCryptoClose, goodNews );
-    apply( getLVMVolumes(), tryUmount, goodNews );
-    apply( getPVGroups( deviceName ), tryVGDisable, goodNews );
+    for ( const QString& path : std::as_const( candidates ) )
+    {
+        // An unused path needs no command.  In particular, do not interpret
+        // "not mounted" as a cleanup failure and do not write a new swap
+        // signature here; swap creation/reformatting belongs to the plan.
+        if ( !isPathActive( path ) )
+        {
+            continue;
+        }
 
-    apply( getCryptoDevices( m_mapperExceptions ), tryCryptoClose, goodNews );
-    apply( getPartitionsForDevice( deviceName ), tryUmount, goodNews );
-    apply( getSwapsForDevice( m_deviceNode ), tryClearSwap, goodNews );
+        QString failure;
+        const MessageAndPath result = tryUmountDetailed( path, &failure );
+        if ( result.isEmpty() )
+        {
+            failures.append( failure );
+        }
+        else
+        {
+            goodNews.append( result );
+        }
+    }
+
+    // Wait for udev after release attempts, then independently verify the
+    // state that the destructive jobs will rely on.
+    Calamares::Partition::sync();
+    QStringList finalHolderFailures;
+    for ( const QString& path : std::as_const( candidates ) )
+    {
+        const QStringList holders = holdersForDevice( path );
+        if ( !holders.isEmpty() )
+        {
+            finalHolderFailures.append( QStringLiteral( "%1 still has kernel holders: %2." )
+                                             .arg( path, holders.join( QStringLiteral( ", " ) ) ) );
+        }
+    }
+    QStringList activePaths;
+    for ( const QString& path : std::as_const( candidates ) )
+    {
+        if ( isPathActive( path ) )
+        {
+            activePaths.append( path );
+        }
+    }
+
+    if ( !finalHolderFailures.isEmpty() )
+    {
+        failures.append( finalHolderFailures );
+    }
+    if ( !activePaths.isEmpty() )
+    {
+        failures.append( QStringLiteral( "Target paths remain mounted or swapped on: %1." )
+                             .arg( activePaths.join( QStringLiteral( ", " ) ) ) );
+    }
+
+    if ( !failures.isEmpty() )
+    {
+        const QString details = stringify( goodNews ).join( "\n" )
+            + ( goodNews.isEmpty() ? QString() : QStringLiteral( "\n" ) ) + failures.join( "\n" );
+        cWarning() << "ClearMountsJob blocked the write:" << Logger::DebugList( failures );
+        return Calamares::JobResult::error( tr( "Could not safely clear all uses of %1." ).arg( m_deviceNode ),
+                                            details );
+    }
 
     Calamares::JobResult ok = Calamares::JobResult::ok();
     ok.setMessage( tr( "Cleared all mounts for %1" ).arg( m_deviceNode ) );

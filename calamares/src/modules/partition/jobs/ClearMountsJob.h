@@ -19,19 +19,12 @@ class Device;
  * operations can proceed.
  *
  * - partitions on the device are unmounted
- * - swap on the device is disabled and cleared
- * - physical volumes for LVM on the device are disabled
+ * - mounted partitions and active swap on the target are released
+ * - kernel holders are checked before and after release
  *
- * In addition, regardless of device:
- * - almost all(*) /dev/mapper entries (crypto / LUKS, also LVM) are closed
- * - all logical volumes for LVM are unmounted
- * Exceptions to "all /dev/mapper" may be configured through
- * the setMapperExceptions() method. Pass in names of mapper
- * files that should not be closed (e.g. "myvg-mylv").
- *
- * (*) Some exceptions always exist: /dev/mapper/control is never
- *     closed. /dev/mapper/live-* is never closed. /dev/mapper/ventoy
- *     is never closed.
+ * The job is deliberately scoped to the target device and its direct
+ * partitions. It does not close unrelated LUKS/LVM mappings or rewrite swap
+ * signatures. Active RAID members and arrays are rejected.
  *
  */
 class ClearMountsJob : public Calamares::Job
@@ -49,7 +42,7 @@ public:
     QString prettyStatusMessage() const override;
     Calamares::JobResult exec() override;
 
-    ///@brief Sets the list of exceptions (names) when closing /dev/mapper
+    ///@brief Kept for API compatibility; unrelated mapper devices are never touched.
     void setMapperExceptions( const QStringList& names ) { m_mapperExceptions = names; }
 
 private:

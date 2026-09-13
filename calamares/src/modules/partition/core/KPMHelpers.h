@@ -138,7 +138,7 @@ FileSystem::Type luksGenerationToFSName( Config::LuksGeneration luksGeneration )
  * of the error, and details obtained from the operation.
  */
 Calamares::JobResult execute( Operation& operation, const QString& failureMessage );
-Calamares::JobResult execute( Operation& operation, const QString& failureMessage, Device* targetDevice );
+Calamares::JobResult execute( Operation& operation, const QString& failureMessage, Device* targetDevice, Partition* targetPartition = nullptr );
 /** @brief Return a result for an @p operation
  *
  * It's acceptable to use an rvalue: the operation-running is the effect
@@ -151,9 +151,9 @@ execute( Operation&& operation, const QString& failureMessage )
 }
 
 static inline Calamares::JobResult
-execute( Operation&& operation, const QString& failureMessage, Device* targetDevice )
+execute( Operation&& operation, const QString& failureMessage, Device* targetDevice, Partition* targetPartition = nullptr )
 {
-    return execute( operation, failureMessage, targetDevice );
+    return execute( operation, failureMessage, targetDevice, targetPartition );
 }
 
 /** @brief Is this an MSDOS partition table?

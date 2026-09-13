@@ -10,6 +10,7 @@
 #include "ChangeFilesystemLabelJob.h"
 
 #include "core/KPMHelpers.h"
+#include "core/StorageExecutionGuard.h"
 
 #include "utils/Logger.h"
 
@@ -61,6 +62,11 @@ ChangeFilesystemLabelJob::exec()
         return Calamares::JobResult::ok();
     }
 
+    QString reason;
+    if ( !PartitionStorage::validatePlannedDevice( m_device->deviceNode(), &reason )
+         || !PartitionStorage::verifyUnused( { m_partition->partitionPath() }, &reason ) )
+    { return Calamares::JobResult::error( tr( "Cannot verify the filesystem label target." ), reason ); }
+
     // Check for luks device
     if ( partition()->fileSystem().type() == FileSystem::Luks )
     {
@@ -72,15 +78,6 @@ ChangeFilesystemLabelJob::exec()
             tr( "The installer failed to update partition table on disk '%1'.", "@info" ).arg( m_device->name() ) );
     }
 
-    Report report( nullptr );
-    SetFileSystemLabelOperation op( *partition(), m_label );
-    op.setStatus( Operation::StatusRunning );
-
-    if ( op.execute( report ) )
-    {
-        return Calamares::JobResult::ok();
-    }
-    return Calamares::JobResult::error(
-        tr( "The installer failed to update partition table on disk '%1'.", "@info" ).arg( m_device->name() ),
-        report.toText() );
+    return KPMHelpers::execute( SetFileSystemLabelOperation( *partition(), m_label ),
+        tr( "The installer failed to update the filesystem label." ), m_device, m_partition );
 }

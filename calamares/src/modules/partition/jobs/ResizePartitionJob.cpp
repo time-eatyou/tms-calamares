@@ -70,7 +70,7 @@ ResizePartitionJob::exec()
                                 tr( "The installer failed to resize partition %1 on disk '%2'." )
                                     .arg( m_partition->partitionPath() )
                                     .arg( m_device->name() ),
-                                m_device );
+                                m_device, m_partition );
 }
 
 void

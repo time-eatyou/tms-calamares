@@ -23,6 +23,9 @@
 #include "core/PartitionModel.h"
 #include "core/PartitionTablePolicy.h"
 #include "core/RaidProbe.h"
+#include "core/StorageExecutionGuard.h"
+#include "core/DeviceIdentity.h"
+#include <QJsonArray>
 #include "jobs/AutoMountManagementJob.h"
 #include "jobs/ChangeFilesystemLabelJob.h"
 #include "jobs/ClearMountsJob.h"
@@ -65,6 +68,7 @@
 #include <kpmcore/fs/lvm2_pv.h>
 
 // Qt
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -138,6 +142,49 @@ raidAssemblyRecord( const PartitionRaid::ArrayInfo& array, const QString& reason
     return record;
 }
 
+// Keep ownership independently of global storage, including across rescans.
+static QVariantMap installerAssembledArrays;
+static QMutex installerAssembledArraysMutex;
+
+static void
+releaseInstallerReadOnlyArrays()
+{
+    if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->isRunning() )
+    {
+        return;
+    }
+    QMutexLocker locker( &installerAssembledArraysMutex );
+    for ( auto it = installerAssembledArrays.begin(); it != installerAssembledArrays.end(); )
+    {
+        const QString node = it.key();
+        const QString name = QFileInfo( node ).canonicalFilePath().section( '/', -1 );
+        QFile uuid( QStringLiteral( "/sys/class/block/%1/md/uuid" ).arg( name ) );
+        QFile state( QStringLiteral( "/sys/class/block/%1/md/array_state" ).arg( name ) );
+        QString reason;
+        // Never stop an array promoted for installation, or a replacement at the same path.
+        if ( name.isEmpty() || !uuid.open( QIODevice::ReadOnly )
+             || QString::fromUtf8( uuid.readAll() ).trimmed() != it.value().toMap().value( "sysUuid" ).toString()
+             || !state.open( QIODevice::ReadOnly )
+             || QString::fromUtf8( state.readAll() ).trimmed() != QStringLiteral( "readonly" )
+             || !PartitionStorage::verifyUnused( { node }, &reason ) )
+        {
+            cDebug() << "Retaining installer-assembled RAID array" << node << reason;
+            ++it;
+            continue;
+        }
+        const auto result = Calamares::System::runCommand( { "mdadm", "--stop", node }, std::chrono::seconds( 10 ) );
+        if ( result.getExitCode() == 0 )
+        {
+            it = installerAssembledArrays.erase( it );
+        }
+        else
+        {
+            cWarning() << "Could not release installer-assembled RAID array" << node << result.getOutput();
+            ++it;
+        }
+    }
+}
+
 static QVariantList
 assembleReadOnlyRaidCandidates( const QList< PartitionRaid::ArrayInfo >& arrays )
 {
@@ -172,7 +219,7 @@ assembleReadOnlyRaidCandidates( const QList< PartitionRaid::ArrayInfo >& arrays 
             continue;
         }
 
-        QStringList command { "mdadm", "--assemble", "--readonly", "--run", "--uuid", array.uuid,
+        QStringList command { "mdadm", "--assemble", "--readonly", "--uuid", array.uuid,
                               array.devicePath };
         command += array.members;
         cDebug() << "Software RAID controlled read-only assembly command:" << Logger::RedactedCommand( command );
@@ -181,7 +228,20 @@ assembleReadOnlyRaidCandidates( const QList< PartitionRaid::ArrayInfo >& arrays 
                  << Logger::NoQuote << result.getOutput();
         if ( result.getExitCode() == 0 )
         {
-            assembled.append( raidAssemblyRecord( array, QStringLiteral( "assembled read-only by installer" ) ) );
+            auto record = raidAssemblyRecord( array, QStringLiteral( "assembled read-only by installer" ) );
+            const QString name = QFileInfo( array.devicePath ).canonicalFilePath().section( '/', -1 );
+            QFile uuid( QStringLiteral( "/sys/class/block/%1/md/uuid" ).arg( name ) );
+            if ( !name.isEmpty() && uuid.open( QIODevice::ReadOnly ) )
+            {
+                const QString sysUuid = QString::fromUtf8( uuid.readAll() ).trimmed();
+                if ( !sysUuid.isEmpty() )
+                {
+                    record.insert( "sysUuid", sysUuid );
+                    QMutexLocker locker( &installerAssembledArraysMutex );
+                    installerAssembledArrays.insert( array.devicePath, record );
+                }
+            }
+            assembled.append( record );
         }
         else
         {
@@ -198,7 +258,8 @@ assembleReadOnlyRaidCandidates( const QList< PartitionRaid::ArrayInfo >& arrays 
     }
     if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->globalStorage() )
     {
-        queue->globalStorage()->insert( "storageRaidAssembled", assembled );
+        QMutexLocker locker( &installerAssembledArraysMutex );
+        queue->globalStorage()->insert( "storageRaidAssembled", installerAssembledArrays.values() );
         queue->globalStorage()->insert( "storageRaidAssemblyFailures", failures );
     }
     return assembled;
@@ -212,8 +273,8 @@ recordSoftwareRaidProbe()
              << Logger::NoQuote << mdstat.getOutput();
 
     const auto metadata = Calamares::System::runCommand(
-        { "mdadm", "--examine", "--brief", "--scan", "--config=partitions" }, std::chrono::seconds( 30 ) );
-    cDebug() << "Software RAID read-only probe: mdadm --examine --brief --scan --config=partitions exit"
+        { "mdadm", "--examine", "--verbose", "--scan", "--config=partitions" }, std::chrono::seconds( 30 ) );
+    cDebug() << "Software RAID read-only probe: mdadm --examine --verbose --scan --config=partitions exit"
              << metadata.getExitCode()
              << "output:\n" << Logger::NoQuote << metadata.getOutput();
     if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->globalStorage() )
@@ -232,7 +293,7 @@ recordSoftwareRaidProbe()
             const auto refreshedStatus
                 = Calamares::System::runCommand( { "cat", "/proc/mdstat" }, std::chrono::seconds( 5 ) );
             const auto refreshedMetadata = Calamares::System::runCommand(
-                { "mdadm", "--examine", "--brief", "--scan", "--config=partitions" }, std::chrono::seconds( 30 ) );
+                { "mdadm", "--examine", "--verbose", "--scan", "--config=partitions" }, std::chrono::seconds( 30 ) );
             status = PartitionRaid::parseMdstat( refreshedStatus.getOutput() );
             metadataSnapshot = PartitionRaid::parseMdadmScan( refreshedMetadata.getOutput() );
             snapshot = PartitionRaid::mergeSnapshots( status, metadataSnapshot );
@@ -386,6 +447,11 @@ PartitionCoreModule::DeviceInfo::DeviceInfo( Device* _device )
     , immutableDevice( new Device( *_device ) )
     , isAvailable( true )
 {
+    QString reason;
+    if ( !PartitionStorage::rememberDevice( _device, &reason ) )
+    {
+        cWarning() << "Storage baseline unavailable:" << reason;
+    }
 }
 
 PartitionCoreModule::DeviceInfo::~DeviceInfo() {}
@@ -428,6 +494,10 @@ PartitionCoreModule::PartitionCoreModule( QObject* parent )
     , m_deviceModel( new DeviceModel( this ) )
     , m_bootLoaderModel( new BootLoaderModel( this ) )
 {
+    connect( QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this]() {
+        QMutexLocker locker( &m_revertMutex );
+        releaseInstallerReadOnlyArrays();
+    } );
     if ( !m_kpmcore )
     {
         qFatal( "Failed to initialize KPMcore backend" );
@@ -446,6 +516,8 @@ PartitionCoreModule::init()
 void
 PartitionCoreModule::doInit()
 {
+    if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->isRunning() )
+    { cWarning() << "Refusing to rescan while storage jobs are running."; return; }
     FileSystemFactory::init();
     recordSoftwareRaidProbe();
 
@@ -594,7 +666,7 @@ PartitionCoreModule::createPartitionTable( Device* device, PartitionTable::Table
             : QVariantList(),
         device->deviceNode() );
     if ( device->type() == Device::Type::SoftwareRAID_Device || device->type() == Device::Type::FakeRAID_Device
-         || SoftwareRAID::isRaidMember( device->deviceNode() ) || knownRaidMember )
+         || SoftwareRAID::isRaidMember( device->deviceNode() ) || SoftwareRAID::isRaidPath( device->deviceNode() ) || knownRaidMember )
     {
         cError() << "Refusing ordinary partition-table creation on RAID device" << device->deviceNode();
         return false;
@@ -856,11 +928,143 @@ findEssentialLVs( const QList< PartitionCoreModule::DeviceInfo* >& infos )
     return essentialLV;
 }
 
+namespace
+{
+class StoragePlanFailure : public Calamares::Job
+{
+public:
+    explicit StoragePlanFailure( const QString& error ) : m_error( error ) {}
+    QString prettyName() const override { return QStringLiteral( "Validate the storage installation plan" ); }
+    Calamares::JobResult exec() override
+    { return Calamares::JobResult::error( QStringLiteral( "Storage plan cannot be executed." ), m_error ); }
+private:
+    QString m_error;
+};
+
+QVariantMap makeRaidInstallPlan( const PartitionCoreModule* core, QString& error )
+{
+    const auto* root = core->findPartitionByMountPoint( "/" );
+    if ( !root ) { return {}; }
+    const QString node = root->devicePath();
+    const QString sys = "/sys/class/block/" + QFileInfo( QFileInfo( node ).canonicalFilePath() ).fileName();
+    if ( !QDir( sys + "/md" ).exists() ) { return {}; }
+    if ( root->partitionPath() != node || root->firstSector() != 0
+         || !PartitionStorage::scannedTable( node ).isEmpty() )
+    { error = "RAID1 requires a direct filesystem on the array; nested partition tables are unsupported."; return {}; }
+    const auto read = []( const QString& path )
+    {
+        QFile file( path );
+        return file.open( QIODevice::ReadOnly ) ? QString::fromLocal8Bit( file.readAll() ).trimmed() : QString();
+    };
+    QVariantMap plan;
+    plan.insert( "devicePath", node );
+    plan.insert( "uuid", read( sys + "/md/uuid" ) );
+    QVariantMap members, disks, diskTables, efiPartitions;
+    QStringList biosTargets, efiDirectories;
+    for ( const auto& name : QDir( sys + "/slaves" ).entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
+    {
+        const QString member = "/dev/" + name;
+        members.insert( member, PartitionStorage::stableIdentityForNode( member ) );
+        const QString parent = QFileInfo( QFileInfo( "/sys/class/block/" + name ).canonicalFilePath() ).dir().dirName();
+        const QString disk = "/dev/" + parent;
+        const QString identity = PartitionStorage::stableIdentityForNode( disk );
+        if ( disks.contains( disk ) || identity.isEmpty() || disks.values().contains( identity )
+             || !PartitionStorage::validatePlannedDevice( disk, &error ) )
+        { if ( error.isEmpty() ) { error = "RAID1 boot disks must have distinct verified identities."; } return {}; }
+        disks.insert( disk, identity );
+        const auto table = PartitionStorage::scannedTable( disk );
+        diskTables.insert( disk, table.toVariantMap() );
+        if ( !PartUtils::isEfiSystem() )
+        {
+            bool bootable = false;
+            const auto partitions = table.value( "partitions" ).toArray();
+            if ( table.value( "label" ).toString() == "gpt" )
+            {
+                for ( const auto& entry : partitions )
+                {
+                    const auto partition = entry.toObject();
+                    if ( partition.value( "type" ).toString().compare( "21686148-6449-6e6f-744e-656564454649", Qt::CaseInsensitive ) == 0
+                         && partition.value( "node" ).toString() != member
+                         && partition.value( "size" ).toVariant().toLongLong()
+                              * table.value( "sectorsize" ).toInt( 512 ) >= 8 * 1024 * 1024 )
+                    { bootable = true; }
+                }
+            }
+            else if ( table.value( "label" ).toString() == "dos" && !partitions.isEmpty() )
+            {
+                bootable = true;
+                for ( const auto& entry : partitions )
+                {
+                    if ( entry.toObject().value( "start" ).toVariant().toLongLong()
+                         * table.value( "sectorsize" ).toInt( 512 ) < 1024 * 1024 ) { bootable = false; }
+                }
+            }
+            if ( !bootable ) { error = "Missing independent BIOS embedding space on " + disk; return {}; }
+            biosTargets.append( disk );
+        }
+        else
+        {
+            QString mount;
+            for ( const auto* esp : core->efiSystemPartitions() )
+            {
+                if ( esp->devicePath() == disk && esp->partitionPath() != member
+                     && esp->fileSystem().type() == FileSystem::Fat32
+                     && ( esp->activeFlags() & KPM_PARTITION_FLAG_ESP )
+                     && !PartitionInfo::mountPoint( esp ).isEmpty() )
+                {
+                    if ( !mount.isEmpty() ) { error = "Multiple ESPs selected on " + disk; return {}; }
+                    mount = PartitionInfo::mountPoint( esp );
+                    efiPartitions.insert( mount, esp->partitionPath() );
+                }
+            }
+            if ( mount.isEmpty() || efiDirectories.contains( mount ) || table.value( "label" ).toString() != "gpt" )
+            { error = "Every RAID1 member disk needs an independently mounted GPT ESP."; return {}; }
+            efiDirectories.append( mount );
+        }
+    }
+    plan.insert( "memberIdentities", members );
+    plan.insert( "diskIdentities", disks );
+    plan.insert( "diskTables", diskTables );
+    plan.insert( "efiPartitions", efiPartitions );
+    plan.insert( "biosTargets", biosTargets );
+    plan.insert( "efiDirectories", efiDirectories );
+    if ( !PartitionStorage::validatePlannedDevice( node, &error ) || !PartitionStorage::validateRaidState( plan, &error ) )
+    { return {}; }
+    return plan;
+}
+}
+
 Calamares::JobList
 PartitionCoreModule::jobs( const Config* config ) const
 {
     Calamares::JobList lst;
     QList< Device* > devices;
+    QString planError;
+    const QVariantMap raidPlan = makeRaidInstallPlan( this, planError );
+    auto* storage = Calamares::JobQueue::instance()->globalStorage();
+    if ( !raidPlan.isEmpty() )
+    {
+        const QString rootNode = raidPlan.value( "devicePath" ).toString();
+        const auto bootDisks = raidPlan.value( "diskIdentities" ).toMap();
+        const auto espNodes = raidPlan.value( "efiPartitions" ).toMap().values();
+        for ( const auto* info : m_deviceInfos )
+        {
+            const QString node = info->device->deviceNode();
+            if ( node != rootNode && !bootDisks.contains( node ) ) { continue; }
+            for ( const auto& job : info->jobs() )
+            {
+                auto* format = qobject_cast< FormatPartitionJob* >( job.data() );
+                if ( !format || ( node != rootNode && !espNodes.contains( format->partition()->partitionPath() ) ) )
+                { planError = "RAID1 installation may only format its direct root filesystem and the explicitly selected ESPs."; }
+            }
+        }
+    }
+    storage->insert( "storageRaidInstallPlan", raidPlan );
+    if ( !planError.isEmpty() )
+    {
+        lst << Calamares::job_ptr( new StoragePlanFailure( planError ) );
+        return lst;
+    }
 
 #ifdef DEBUG_PARTITION_UNSAFE
 #ifdef DEBUG_PARTITION_BAIL_OUT
@@ -891,6 +1095,18 @@ PartitionCoreModule::jobs( const Config* config ) const
         {
             auto* job = new ClearMountsJob( info->device.data() );
             job->setMapperExceptions( essentialMounts );
+            bool wholeDevice = false;
+            QStringList affected;
+            for ( const auto& operation : info->jobs() )
+            {
+                if ( qobject_cast< CreatePartitionTableJob* >( operation.data() ) ) { wholeDevice = true; }
+                else if ( auto* partitionJob = qobject_cast< PartitionJob* >( operation.data() ) )
+                {
+                    if ( !partitionJob->originalPath().isEmpty() ) { affected.append( partitionJob->originalPath() ); }
+                }
+                else { wholeDevice = true; }
+            }
+            if ( !wholeDevice ) { job->setAffectedPaths( affected ); }
             lst << Calamares::job_ptr( job );
         }
     }
@@ -1259,6 +1475,8 @@ PartitionCoreModule::layoutApply( Device* dev,
 void
 PartitionCoreModule::revert()
 {
+    if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->isRunning() )
+    { cWarning() << "Refusing to discard models while jobs are running."; return; }
     QMutexLocker locker( &m_revertMutex );
     qDeleteAll( m_deviceInfos );
     m_deviceInfos.clear();
@@ -1271,6 +1489,8 @@ PartitionCoreModule::revert()
 void
 PartitionCoreModule::revertAllDevices()
 {
+    if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->isRunning() )
+    { cWarning() << "Refusing to discard models while jobs are running."; return; }
     for ( auto it = m_deviceInfos.begin(); it != m_deviceInfos.end(); )
     {
         // In new VGs device info, there will be always a CreateVolumeGroupJob as the first job in jobs list
@@ -1308,6 +1528,8 @@ PartitionCoreModule::revertAllDevices()
 void
 PartitionCoreModule::revertDevice( Device* dev, bool individualRevert )
 {
+    if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->isRunning() )
+    { cWarning() << "Refusing to replace a device model while jobs are running."; return; }
     QMutexLocker locker( &m_revertMutex );
     DeviceInfo* devInfo = infoForDevice( dev );
 
@@ -1318,6 +1540,12 @@ PartitionCoreModule::revertDevice( Device* dev, bool individualRevert )
     devInfo->forgetChanges();
     CoreBackend* backend = CoreBackendManager::self()->backend();
     Device* newDev = backend->scanDevice( devInfo->device->deviceNode() );
+    if ( !newDev )
+    {
+        cWarning() << "Device disappeared during rescan";
+        return;
+    }
+    PartitionStorage::rememberDevice( newDev );
     devInfo->device.reset( newDev );
     devInfo->partitionModel->init( newDev, m_osproberLines );
 

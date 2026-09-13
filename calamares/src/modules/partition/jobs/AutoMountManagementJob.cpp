@@ -10,10 +10,26 @@
 #include "AutoMountManagementJob.h"
 
 #include "utils/Logger.h"
+#include "JobQueue.h"
 
 AutoMountManagementJob::AutoMountManagementJob( bool disable )
     : m_disable( disable )
 {
+    if ( auto* queue = Calamares::JobQueue::instance() )
+    {
+        connect( queue, &Calamares::JobQueue::finished, this, &AutoMountManagementJob::restore );
+    }
+}
+
+AutoMountManagementJob::~AutoMountManagementJob() { restore(); }
+
+void AutoMountManagementJob::restore()
+{
+    if ( m_stored )
+    {
+        Calamares::Partition::automountRestore( m_stored );
+        m_stored.reset();
+    }
 }
 
 QString

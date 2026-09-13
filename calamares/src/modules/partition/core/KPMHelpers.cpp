@@ -11,6 +11,8 @@
 
 #include "core/KPMHelpers.h"
 #include "core/StorageExecutionGuard.h"
+#include "GlobalStorage.h"
+#include "JobQueue.h"
 
 #include "core/PartitionInfo.h"
 
@@ -22,6 +24,12 @@
 #include <kpmcore/backend/corebackendmanager.h>
 #include <kpmcore/core/device.h>
 #include <kpmcore/core/partition.h>
+#include <kpmcore/ops/createpartitiontableoperation.h>
+#include <kpmcore/ops/deleteoperation.h>
+#include <kpmcore/ops/newoperation.h>
+#include <kpmcore/ops/setpartflagsoperation.h>
+#include <QFileInfo>
+#include <QDir>
 #include <kpmcore/fs/filesystem.h>
 #include <kpmcore/fs/filesystemfactory.h>
 #include <kpmcore/fs/luks.h>
@@ -341,7 +349,7 @@ execute( Operation& operation, const QString& failureMessage )
 }
 
 Calamares::JobResult
-execute( Operation& operation, const QString& failureMessage, Device* targetDevice )
+execute( Operation& operation, const QString& failureMessage, Device* targetDevice, Partition* targetPartition )
 {
     if ( !targetDevice )
     {
@@ -356,11 +364,49 @@ execute( Operation& operation, const QString& failureMessage, Device* targetDevi
     }
 
     QString probeError;
-    if ( !PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "before KPMcore operation" ), &probeError ) )
+    if ( expected.stableId.startsWith( "md:" ) )
+    {
+        const auto plan = Calamares::JobQueue::instance()->globalStorage()->value( "storageRaidInstallPlan" ).toMap();
+        if ( plan.value( "devicePath" ).toString() != expected.deviceNode
+             || !PartitionStorage::validateRaidState( plan, &probeError ) )
+        { return Calamares::JobResult::error( failureMessage, probeError ); }
+    }
+    if ( !PartitionStorage::validatePlannedDevice( expected.deviceNode, &probeError ) )
     {
         return Calamares::JobResult::error( failureMessage, probeError );
     }
 
+    const qint64 targetStart = targetPartition ? targetPartition->firstSector() : -1;
+    const qint64 targetLength = targetPartition ? targetPartition->length() : -1;
+    QStringList writePaths { expected.deviceNode };
+    if ( targetPartition && !targetPartition->partitionPath().isEmpty()
+         && ( !dynamic_cast< NewOperation* >( &operation ) || QFileInfo::exists( targetPartition->partitionPath() ) ) )
+    { writePaths.append( targetPartition->partitionPath() ); }
+    if ( dynamic_cast< CreatePartitionTableOperation* >( &operation ) )
+    {
+        const QDir sys( "/sys/class/block/" + QFileInfo( expected.deviceNode ).fileName() );
+        for ( const QString& name : sys.entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
+        {
+            if ( QFileInfo::exists( sys.filePath( name + "/partition" ) ) ) { writePaths.append( "/dev/" + name ); }
+        }
+    }
+    QStringList allowedHolders;
+    // Setting table flags does not invalidate a newly created LUKS mapping.
+    // Permit only the mapper owned by this partition's filesystem object,
+    // and still check that mapper itself for mounts, swap and other holders.
+    if ( targetPartition && dynamic_cast< SetPartFlagsOperation* >( &operation ) )
+    {
+        if ( const auto* luks = dynamic_cast< const FS::luks* >( &targetPartition->fileSystem() );
+             luks && luks->isCryptOpen() && QFileInfo::exists( luks->mapperName() ) )
+        {
+            const QString name = QFileInfo( QFileInfo( luks->mapperName() ).canonicalFilePath() ).fileName();
+            const auto slaves = QDir( "/sys/class/block/" + name + "/slaves" ).entryList( QDir::Dirs | QDir::NoDotAndDotDot );
+            if ( slaves == QStringList { QFileInfo( targetPartition->partitionPath() ).fileName() } )
+            { allowedHolders.append( luks->mapperName() ); }
+        }
+    }
+    if ( !PartitionStorage::verifyUnused( writePaths, &probeError, allowedHolders ) )
+    { return Calamares::JobResult::error( failureMessage, probeError ); }
     operation.setStatus( Operation::StatusRunning );
     Report report( nullptr );
     const bool executed = operation.execute( report );
@@ -384,6 +430,34 @@ execute( Operation& operation, const QString& failureMessage, Device* targetDevi
     }
     if ( executed )
     {
+        if ( dynamic_cast< CreatePartitionTableOperation* >( &operation ) )
+        {
+            const QString type = targetDevice->partitionTable()->type() == PartitionTable::gpt ? "gpt" : "dos";
+            if ( !PartitionStorage::verifyEmptyTable( expected.deviceNode, type, &probeError ) )
+            { return Calamares::JobResult::error( failureMessage, probeError ); }
+        }
+        if ( dynamic_cast< DeleteOperation* >( &operation ) && targetPartition
+             && !PartitionStorage::verifyRemovedRange( expected.deviceNode, targetStart, targetLength, &probeError ) )
+        { return Calamares::JobResult::error( failureMessage, probeError ); }
+        // Compare only partitions targeted by this operation. Other preview
+        // partitions may describe future operations and must not be rescanned.
+        if ( !dynamic_cast< CreatePartitionTableOperation* >( &operation )
+             && !dynamic_cast< DeleteOperation* >( &operation ) )
+        {
+            for ( auto it = PartitionIterator::begin( targetDevice ); it != PartitionIterator::end( targetDevice ); ++it )
+            {
+                if ( operation.targets( **it ) && !( *it )->roles().has( PartitionRole::Unallocated )
+                     && !PartitionStorage::verifyPartition( expected.deviceNode, ( *it )->partitionPath(),
+                         ( *it )->firstSector(), ( *it )->length(), QString(), &probeError ) )
+                {
+                    return Calamares::JobResult::error( failureMessage, probeError );
+                }
+            }
+        }
+        if ( !PartitionStorage::acceptVerifiedState( expected.deviceNode, &probeError ) )
+        {
+            return Calamares::JobResult::error( failureMessage, probeError );
+        }
         return Calamares::JobResult::ok();
     }
 

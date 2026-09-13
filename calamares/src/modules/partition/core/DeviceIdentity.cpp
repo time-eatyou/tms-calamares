@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QUuid>
 
 namespace
 {
@@ -29,12 +30,11 @@ sysfsParentBlockName( const QString& deviceNode )
         return name;
     }
 
-    const QStringList parts = target.split( QLatin1Char( '/' ), Qt::SkipEmptyParts );
-    const int blockIndex = parts.indexOf( QStringLiteral( "block" ) );
-    if ( blockIndex >= 0 && blockIndex + 1 < parts.size() )
+    if ( QFile::exists( QStringLiteral( "/sys/class/block/%1/partition" ).arg( name ) ) )
     {
-        return parts.at( blockIndex + 1 );
+        return QFileInfo( target ).dir().dirName();
     }
+
     return name;
 }
 
@@ -66,7 +66,8 @@ byIdIdentity( const QString& deviceNode )
 
     const QStringList entries = byId.entryList( QDir::System | QDir::NoDotAndDotDot, QDir::Name );
     const QStringList preferredPrefixes { QStringLiteral( "wwn-" ), QStringLiteral( "ata-" ),
-                                          QStringLiteral( "nvme-" ), QStringLiteral( "scsi-" ) };
+                                          QStringLiteral( "nvme-" ), QStringLiteral( "scsi-" ),
+                                          QStringLiteral( "virtio-" ), QStringLiteral( "usb-" ) };
     for ( const QString& prefix : preferredPrefixes )
     {
         for ( const QString& entry : entries )
@@ -84,10 +85,56 @@ byIdIdentity( const QString& deviceNode )
     }
     return {};
 }
+
+QString
+byPathEntry( const QString& deviceNode )
+{
+    const QString canonicalNode = QFileInfo( deviceNode ).canonicalFilePath();
+    if ( canonicalNode.isEmpty() )
+    {
+        return {};
+    }
+
+    const QDir byPath( QStringLiteral( "/dev/disk/by-path" ) );
+    if ( !byPath.exists() )
+    {
+        return {};
+    }
+    for ( const QString& entry : byPath.entryList( QDir::System | QDir::NoDotAndDotDot, QDir::Name ) )
+    {
+        if ( QFileInfo( byPath.filePath( entry ) ).canonicalFilePath() == canonicalNode )
+        {
+            return entry;
+        }
+    }
+    return {};
+}
 }  // namespace
 
 namespace PartitionStorage
 {
+
+QString
+virtualDiskIdentity( const QString& systemVendor,
+                     const QString& productName,
+                     const QString& productUuid,
+                     const QString& pathEntry )
+{
+    const QString vendor = systemVendor.trimmed().toLower();
+    const QString product = productName.trimmed().toLower();
+    const bool virtualMachine = vendor.contains( QStringLiteral( "vmware" ) )
+        || vendor.contains( QStringLiteral( "qemu" ) ) || vendor.contains( QStringLiteral( "xen" ) )
+        || vendor.contains( QStringLiteral( "parallels" ) )
+        || ( vendor.contains( QStringLiteral( "innotek" ) ) && product.contains( QStringLiteral( "virtualbox" ) ) )
+        || ( vendor == QStringLiteral( "microsoft corporation" )
+             && product.contains( QStringLiteral( "virtual machine" ) ) );
+    const QUuid uuid( productUuid.trimmed() );
+    if ( !virtualMachine || uuid.isNull() || pathEntry.isEmpty() || pathEntry.contains( '/' ) )
+    {
+        return {};
+    }
+    return QStringLiteral( "vm-slot:%1:%2" ).arg( uuid.toString( QUuid::WithoutBraces ).toLower(), pathEntry );
+}
 
 QString
 stableIdentityForNode( const QString& deviceNode )
@@ -97,10 +144,27 @@ stableIdentityForNode( const QString& deviceNode )
         return {};
     }
 
-    const QString parent = sysfsParentBlockName( deviceNode );
+    const QString canonical = QFileInfo( deviceNode ).canonicalFilePath();
+    if ( canonical.isEmpty() )
+    {
+        return {};
+    }
+    const QString name = QFileInfo( canonical ).fileName();
+    const QString mdUuid = readSysfsValue( QStringLiteral( "/sys/class/block/%1/md/uuid" ).arg( name ) );
+    if ( !mdUuid.isEmpty() )
+    {
+        return QStringLiteral( "md:%1" ).arg( mdUuid );
+    }
+    const QString dmUuid = readSysfsValue( QStringLiteral( "/sys/class/block/%1/dm/uuid" ).arg( name ) );
+    if ( !dmUuid.isEmpty() )
+    {
+        return QStringLiteral( "dm:%1" ).arg( dmUuid );
+    }
+    const QString parent = sysfsParentBlockName( canonical );
     for ( const QString& property : { QStringLiteral( "wwid" ), QStringLiteral( "serial" ) } )
     {
-        const QString value = readSysfsValue( QStringLiteral( "/sys/class/block/%1/device/%2" ).arg( parent, property ) );
+        QString value = readSysfsValue( QStringLiteral( "/sys/class/block/%1/device/%2" ).arg( parent, property ) );
+        if ( value.isEmpty() ) { value = readSysfsValue( QStringLiteral( "/sys/class/block/%1/%2" ).arg( parent, property ) ); }
         if ( !value.isEmpty() )
         {
             return QStringLiteral( "%1:%2" ).arg( property, value );
@@ -112,7 +176,17 @@ stableIdentityForNode( const QString& deviceNode )
         return byId;
     }
 
-    return QStringLiteral( "node:%1" ).arg( deviceNode );
+    if ( const QString virtualId
+         = virtualDiskIdentity( readSysfsValue( QStringLiteral( "/sys/class/dmi/id/sys_vendor" ) ),
+                                readSysfsValue( QStringLiteral( "/sys/class/dmi/id/product_name" ) ),
+                                readSysfsValue( QStringLiteral( "/sys/class/dmi/id/product_uuid" ) ),
+                                byPathEntry( deviceNode ) );
+         !virtualId.isEmpty() )
+    {
+        return virtualId;
+    }
+
+    return {};
 }
 
 QString

@@ -183,7 +183,8 @@ PartitionPage::updateButtons()
         }
         else if ( device->type() != Device::Type::LVM_Device )
         {
-            allow_create_table = true;
+            allow_create_table = !SoftwareRAID::isRaidPath( device->deviceNode() );
+            if ( !allow_create_table ) { allow_create = false; allow_delete = false; }
 
             if ( device->type() == Device::Type::SoftwareRAID_Device
                  && static_cast< SoftwareRAID* >( device )->status() == SoftwareRAID::Status::Inactive )

@@ -12,6 +12,7 @@
 
 #include <QAbstractListModel>
 #include <QList>
+#include <QHash>
 #include <QScopedPointer>
 
 class Device;
@@ -56,6 +57,7 @@ public:
 
 private:
     DeviceList m_devices;
+    QHash< const Device*, QString > m_identities;
 };
 
 #endif /* DEVICEMODEL_H */

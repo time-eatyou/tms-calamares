@@ -26,6 +26,7 @@ public:
     PartitionJob( Partition* partition );
 
     Partition* partition() const { return m_partition; }
+    QString originalPath() const { return m_originalPath; }
 
 public slots:
     /** @brief Translate from KPMCore to Calamares progress.
@@ -38,6 +39,7 @@ public slots:
 protected:
     Calamares::Partition::KPMManager m_kpmcore;
     Partition* m_partition;
+    QString m_originalPath;
 };
 
 #endif /* PARTITIONJOB_H */

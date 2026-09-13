@@ -24,6 +24,9 @@
 #include <kpmcore/core/softwareraid.h>
 
 #include <QProcess>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 
 using Calamares::Partition::PartitionIterator;
 
@@ -149,7 +152,23 @@ getDevices( DeviceType which )
         cWarning() << "No KPM backend found.";
         return {};
     }
-    DeviceList devices = backend->scanDevices( /* not includeReadOnly, not includeLoopback */ ScanFlag( 0 ) );
+    DeviceList devices = backend->scanDevices( ScanFlag::includeReadOnly );
+
+    // KPMcore's volume-manager RAID model describes members. Installation
+    // needs the array block node itself, including a whole-device filesystem.
+    for ( auto*& device : devices )
+    {
+        if ( !device ) { continue; }
+        const QString sys = "/sys/class/block/" + QFileInfo( QFileInfo( device->deviceNode() ).canonicalFilePath() ).fileName();
+        if ( QDir( sys + "/md" ).exists() )
+        {
+            if ( auto* array = backend->scanDevice( device->deviceNode() ) )
+            {
+                delete device;
+                device = array;
+            }
+        }
+    }
 
     /* The list of devices is cleaned up for use:
      *  - some devices can **never** be used (e.g. floppies, nullptr)
@@ -183,6 +202,16 @@ getDevices( DeviceType which )
         if ( !( *it ) )
         {
             cDebug() << Logger::SubEntry << "Skipping nullptr device";
+            it = removeInAllModes( devices, it );
+        }
+        else if ( [&]
+        {
+            const QString sys = "/sys/class/block/" + QFileInfo( QFileInfo( ( *it )->deviceNode() ).canonicalFilePath() ).fileName();
+            QFile ro( sys + "/ro" );
+            return !QDir( sys + "/md" ).exists()
+                && ( !ro.open( QIODevice::ReadOnly ) || ro.readAll().trimmed() != "0" );
+        }() )
+        {
             it = removeInAllModes( devices, it );
         }
         else if ( isZRam( *it ) )

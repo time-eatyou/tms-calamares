@@ -166,6 +166,10 @@ def find_initcpio_features(partitions, root_mount_point):
         if partition["mountPoint"] == "/usr":
             hooks.append("usr")
 
+    if any(p.get("mountPoint") and p.get("device", "").startswith("/dev/md") for p in partitions):
+        hooks.insert(hooks.index("block") + 1, "mdadm_udev")
+        binaries.append("/usr/bin/mdadm")
+
     if encrypt_hook:
         if use_systemd:
             hooks.append("sd-encrypt")

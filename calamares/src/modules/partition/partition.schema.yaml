@@ -49,6 +49,8 @@ properties:
     partitionLayout: { type: array }  # TODO: specify items
     initialPartitioningChoice: { type: string, enum: [ none, erase, replace, alongside, manual ] }
     initialSwapChoice: { type: string, enum: [ none, small, suspend, reuse, file ] }
+    createHybridBootloaderLayout: { type: boolean, default: false }
+    showHybridBootloaderOption: { type: boolean, default: false }
 
     requiredStorage: { type: number }
 required:

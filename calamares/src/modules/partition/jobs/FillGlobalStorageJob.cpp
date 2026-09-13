@@ -14,6 +14,7 @@
 #include "compat/Variant.h"
 #include "core/KPMHelpers.h"
 #include "core/PartitionInfo.h"
+#include "core/StorageExecutionGuard.h"
 
 #include "Branding.h"
 #include "GlobalStorage.h"
@@ -418,5 +419,13 @@ FillGlobalStorageJob::createBootLoaderMap() const
         path = partition->partitionPath();
     }
     map[ "installPath" ] = path;
+    for ( const auto* device : m_devices )
+    {
+        if ( device->deviceNode() == path )
+        {
+            map[ "stableIdentity" ] = PartitionStorage::captureExecutionIdentity( device ).stableId;
+            break;
+        }
+    }
     return map;
 }

@@ -12,6 +12,7 @@
 #include "FormatPartitionJob.h"
 
 #include "core/KPMHelpers.h"
+#include "core/StorageExecutionGuard.h"
 
 #include "partition/FileSystem.h"
 #include "utils/Logger.h"
@@ -68,11 +69,17 @@ FormatPartitionJob::prettyStatusMessage() const
 Calamares::JobResult
 FormatPartitionJob::exec()
 {
+    QString reason;
+    if ( !PartitionStorage::verifyPartition( m_device->deviceNode(), m_partition->partitionPath(),
+         m_partition->firstSector(), m_partition->length(), m_partition->type(), &reason ) )
+    {
+        return Calamares::JobResult::error( tr( "Cannot verify the partition before formatting." ), reason );
+    }
     const auto fsType = m_partition->fileSystem().type();
     auto r = KPMHelpers::execute( CreateFileSystemOperation( *m_device, *m_partition, fsType ),
                                   tr( "The installer failed to format partition %1 on disk '%2'." )
                                       .arg( m_partition->partitionPath(), m_device->name() ),
-                                  m_device );
+                                  m_device, m_partition );
     if ( fsType == FileSystem::Xfs && r.succeeded() )
     {
         // We are going to try to set modern timestamps for the filesystem,

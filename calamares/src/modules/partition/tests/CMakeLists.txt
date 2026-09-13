@@ -26,6 +26,7 @@ calamares_add_test(
         PartitionJobTests.cpp
         ${PartitionModule_SOURCE_DIR}/core/KPMHelpers.cpp
         ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
+        ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
         ${PartitionModule_SOURCE_DIR}/core/PartitionInfo.cpp
         ${PartitionModule_SOURCE_DIR}/core/PartitionTablePolicy.cpp
         ${PartitionModule_SOURCE_DIR}/core/RaidProbe.cpp
@@ -43,6 +44,8 @@ calamares_add_test(
     SOURCES
         ${PartitionModule_SOURCE_DIR}/jobs/ClearMountsJob.cpp
         ${PartitionModule_SOURCE_DIR}/core/RaidProbe.cpp
+        ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
+        ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
         ClearMountsJobTests.cpp
     LIBRARIES calamares::kpmcore
     DEFINITIONS ${_partition_defs}
@@ -55,9 +58,9 @@ calamares_add_test(
         ${PartitionModule_basic_SRC}
         ${PartitionModule_SOURCE_DIR}/core/KPMHelpers.cpp
         ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
+        ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
         ${PartitionModule_SOURCE_DIR}/core/PartitionLayout.cpp
         ${PartitionModule_SOURCE_DIR}/core/DeviceModel.cpp
-        ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
     LIBRARIES calamares::kpmcore Calamares::calamaresui
     DEFINITIONS ${_partition_defs}
 )
@@ -113,6 +116,7 @@ calamares_add_test(
     SOURCES
         StorageExecutionGuardTests.cpp
         ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
+        ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
     LIBRARIES calamares::kpmcore
     DEFINITIONS ${_partition_defs}
 )

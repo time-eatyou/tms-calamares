@@ -27,6 +27,7 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QMetaProperty>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QTimer>
 
@@ -50,6 +51,21 @@ static constexpr const int USERNAME_MAX_LENGTH = 31;
 static const QRegularExpression HOSTNAME_RX( "^[a-zA-Z0-9][-a-zA-Z0-9_]*$" );  // Note anchors begin and end
 static constexpr const int HOSTNAME_MIN_LENGTH = 2;
 static constexpr const int HOSTNAME_MAX_LENGTH = 63;
+
+static QString
+makeRandomHostname()
+{
+    static const QString characters = QStringLiteral( "abcdefghijklmnopqrstuvwxyz0123456789" );
+
+    QString hostname = QStringLiteral( "gg-" );
+    hostname.reserve( 19 );
+    for ( int i = 0; i < 16; ++i )
+    {
+        hostname.append( characters.at( QRandomGenerator::global()->bounded( characters.size() ) ) );
+    }
+
+    return hostname;
+}
 
 static void
 updateGSAutoLogin( bool doAutoLogin, const QString& login )
@@ -1020,6 +1036,12 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
         m_forbiddenHostNames = Calamares::getStringList( hostnameSettings, "forbidden_names" );
         m_forbiddenHostNames << alwaysForbiddenHostNames();
         tidy( m_forbiddenHostNames );
+
+        if ( m_hostnameAction == HostNameAction::EtcHostname
+             || m_hostnameAction == HostNameAction::SystemdHostname )
+        {
+            setHostName( makeRandomHostname() );
+        }
     }
 
     setConfigurationDefaultGroups( configurationMap, m_defaultGroups );

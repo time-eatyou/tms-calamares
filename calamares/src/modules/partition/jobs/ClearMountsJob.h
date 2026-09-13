@@ -22,9 +22,10 @@ class Device;
  * - mounted partitions and active swap on the target are released
  * - kernel holders are checked before and after release
  *
- * The job is deliberately scoped to the target device and its direct
- * partitions. It does not close unrelated LUKS/LVM mappings or rewrite swap
- * signatures. Active RAID members and arrays are rejected.
+ * Release scope comes from the actual jobs. Holders can be released only
+ * when all their providers are in scope; unrelated mappings and signatures
+ * are preserved. RAID members are rejected, while a direct RAID1 filesystem
+ * requires an independently validated installation and boot plan.
  *
  */
 class ClearMountsJob : public Calamares::Job
@@ -37,17 +38,20 @@ public:
      * the device node (name).
      */
     explicit ClearMountsJob( Device* device );
+    void setAffectedPaths( const QStringList& paths ) { m_affectedPaths = paths; m_wholeDevice = false; }
 
     QString prettyName() const override;
     QString prettyStatusMessage() const override;
     Calamares::JobResult exec() override;
 
-    ///@brief Kept for API compatibility; unrelated mapper devices are never touched.
+    ///@brief Names of mappings that must not be released.
     void setMapperExceptions( const QStringList& names ) { m_mapperExceptions = names; }
 
 private:
     const QString m_deviceNode;
     QStringList m_mapperExceptions;
+    QStringList m_affectedPaths;
+    bool m_wholeDevice = true;
 };
 
 #endif  // CLEARMOUNTSJOB_H

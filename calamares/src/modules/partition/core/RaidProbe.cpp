@@ -111,7 +111,7 @@ setAssemblyCandidate( PartitionRaid::ArrayInfo& info )
     {
         reason = QStringLiteral( "at least two explicit member devices are required" );
     }
-    else if ( info.expectedDevices >= 0 && info.expectedDevices != info.members.size() )
+    else if ( info.expectedDevices < 2 || info.expectedDevices != info.members.size() )
     {
         reason = QStringLiteral( "the explicit member count does not match array metadata" );
     }
@@ -251,7 +251,7 @@ parseMdstat( const QString& contents )
     QList< ArrayInfo > result;
     ArrayInfo* current = nullptr;
     const QRegularExpression header(
-        QStringLiteral( R"(^\s*(\S+)\s+:\s+(active|inactive|auto-read-only)\s+(\S+)(?:\s+(.*))?$)" ),
+        QStringLiteral( R"(^\s*(\S+)\s+:\s+(active|inactive|auto-read-only)\s+(?:\((?:auto-)?read-only\)\s+)?(\S+)(?:\s+(.*))?$)" ),
         QRegularExpression::CaseInsensitiveOption );
     const QRegularExpression count( QStringLiteral( R"(\[(\d+)/(\d+)\])" ) );
     const QRegularExpression metadata( QStringLiteral( R"(\bsuper\s+([^\s]+))" ),
@@ -273,7 +273,13 @@ parseMdstat( const QString& contents )
                 ? ArrayState::Inactive
                 : ArrayState::Active;
 
-            for ( const QString& token : match.captured( 4 ).split( QLatin1Char( ' ' ), Qt::SkipEmptyParts ) )
+            QString memberTokens = match.captured( 4 );
+            if ( !current->level.startsWith( "raid" ) && current->level != "linear" )
+            {
+                memberTokens.prepend( current->level + ' ' );
+                current->level.clear();
+            }
+            for ( const QString& token : memberTokens.split( QLatin1Char( ' ' ), Qt::SkipEmptyParts ) )
             {
                 const QString member = devicePathForToken( token );
                 if ( !member.isEmpty() && !current->members.contains( member ) )
@@ -331,16 +337,18 @@ QList< ArrayInfo >
 parseMdadmScan( const QString& contents )
 {
     QList< ArrayInfo > result;
-    const QRegularExpression keyValue( QStringLiteral( R"((\w+)=((?:"[^"]*")|(?:[^\s]+)))" ) );
+    const QRegularExpression keyValue( QStringLiteral( R"(([\w-]+)=((?:"[^"]*")|(?:[^\s]+)))" ) );
 
+    QStringList records;
     for ( const QString& line : contents.split( QLatin1Char( '\n' ) ) )
     {
         const QString trimmed = line.trimmed();
-        if ( !trimmed.startsWith( QStringLiteral( "ARRAY " ) ) )
-        {
-            continue;
-        }
-
+        if ( trimmed.startsWith( "ARRAY " ) ) { records.append( trimmed ); }
+        else if ( !records.isEmpty() && !line.isEmpty() && line.front().isSpace() && trimmed.contains( '=' ) )
+        { records.last().append( ' ' + trimmed ); }
+    }
+    for ( const QString& trimmed : records )
+    {
         ArrayInfo info;
         const QStringList words = trimmed.split( QLatin1Char( ' ' ), Qt::SkipEmptyParts );
         if ( words.size() > 1 )
@@ -372,6 +380,12 @@ parseMdadmScan( const QString& contents )
             else if ( key == QStringLiteral( "level" ) )
             {
                 info.level = value;
+            }
+            else if ( key == QStringLiteral( "num-devices" ) )
+            {
+                bool valid;
+                const int count = value.toInt( &valid );
+                info.expectedDevices = valid ? count : -1;
             }
             else if ( key == QStringLiteral( "devices" ) )
             {

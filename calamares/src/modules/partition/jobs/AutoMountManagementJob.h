@@ -30,6 +30,8 @@ class AutoMountManagementJob : public Calamares::Job
     Q_OBJECT
 public:
     AutoMountManagementJob( bool disable = true );
+    ~AutoMountManagementJob() override;
+    void restore();
 
     QString prettyName() const override;
     Calamares::JobResult exec() override;

@@ -43,6 +43,10 @@ INSTALL = object()
 REMOVE = object()
 mode_packages = None  # Changes to INSTALL or REMOVE
 
+# Installing repository packages generally needs network access. Removing
+# packages and installing local package files do not.
+ONLINE_INSTALL_OPERATIONS = frozenset(("install", "try_install"))
+
 
 def _change_mode(mode):
     global mode_packages
@@ -759,13 +763,14 @@ def run():
     else:
         return "Bad backend", "backend=\"{}\"".format(backend)
 
+    has_internet = bool(libcalamares.globalstorage.value("hasInternet"))
     skip_this = libcalamares.job.configuration.get("skip_if_no_internet", False)
-    if skip_this and not libcalamares.globalstorage.value("hasInternet"):
+    if skip_this and not has_internet:
         libcalamares.utils.warning( "Package installation has been skipped: no internet" )
         return None
 
     update_db = libcalamares.job.configuration.get("update_db", False)
-    if update_db and libcalamares.globalstorage.value("hasInternet"):
+    if update_db and has_internet:
         try:
             pkgman.update_db()
         except subprocess.CalledProcessError as e:
@@ -777,7 +782,7 @@ def run():
                     .format(e.cmd, e.returncode))
 
     update_system = libcalamares.job.configuration.get("update_system", False)
-    if update_system and libcalamares.globalstorage.value("hasInternet"):
+    if update_system and has_internet:
         try:
             pkgman.update_system()
         except subprocess.CalledProcessError as e:
@@ -788,9 +793,29 @@ def run():
                     _("The package manager could not update the system. The command <pre>{!s}</pre> returned error code {!s}.")
                     .format(e.cmd, e.returncode))
 
-    operations = libcalamares.job.configuration.get("operations", [])
+    operations = list(libcalamares.job.configuration.get("operations", []))
     if libcalamares.globalstorage.contains("packageOperations"):
-        operations += libcalamares.globalstorage.value("packageOperations")
+        operations.extend(libcalamares.globalstorage.value("packageOperations"))
+
+    skip_install = libcalamares.job.configuration.get(
+        "skip_install_if_no_internet", False
+    )
+    if skip_install and not has_internet:
+        offline_operations = []
+        for entry in operations:
+            entry = {
+                key: value
+                for key, value in entry.items()
+                if key not in ONLINE_INSTALL_OPERATIONS
+            }
+            # A source-only entry has no operation left to execute.
+            if any(key != "source" for key in entry):
+                offline_operations.append(entry)
+        operations = offline_operations
+        libcalamares.utils.warning(
+            "Online package installation has been skipped: no internet; "
+            "package removal and local installation will continue"
+        )
 
     mode_packages = None
     total_packages = 0

@@ -8,9 +8,11 @@
  */
 
 #include "PartitionJob.h"
+#include <kpmcore/core/partition.h>
 
 PartitionJob::PartitionJob( Partition* partition )
     : m_partition( partition )
+    , m_originalPath( partition ? partition->partitionPath() : QString() )
 {
 }
 

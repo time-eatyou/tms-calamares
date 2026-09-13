@@ -16,6 +16,8 @@ private Q_SLOTS:
     void detectsChangingOrDegradedArray();
     void mergesMdadmMetadataAndNormalizesPath();
     void recognizesExplicitInactiveAssemblyCandidate();
+    void parsesReadOnlyAndMultilineMetadata();
+    void rejectsUnknownAssemblyCount();
     void ignoresDeviceCountAsMember();
     void rejectsMetadataConflict();
     void rejectsUnsupportedAssemblyLevel();
@@ -73,7 +75,7 @@ RaidProbeTests::mergesMdadmMetadataAndNormalizesPath()
         "md0 : active raid1 sdb1[1] sda1[0]\n"
         "      1048576 blocks [2/2] [UU]\n" );
     const QString metadata = QStringLiteral(
-        "ARRAY /dev/md/0 metadata=1.2 UUID=aaaa-bbbb name=host:0 level=raid1 devices=/dev/sda1,/dev/sdb1\n" );
+        "ARRAY /dev/md/0 metadata=1.2 UUID=aaaa-bbbb name=host:0 level=raid1 num-devices=2 devices=/dev/sda1,/dev/sdb1\n" );
 
     const auto arrays = PartitionRaid::mergeSnapshots( PartitionRaid::parseMdstat( mdstat ),
                                                        PartitionRaid::parseMdadmScan( metadata ) );
@@ -94,7 +96,7 @@ void
 RaidProbeTests::recognizesExplicitInactiveAssemblyCandidate()
 {
     const auto arrays = PartitionRaid::parseMdadmScan(
-        QStringLiteral( "ARRAY /dev/md/1 metadata=1.2 UUID=cccc level=raid1 devices=/dev/sdc1,/dev/sdd1\n" ) );
+        QStringLiteral( "ARRAY /dev/md/1 metadata=1.2 UUID=cccc level=raid1 num-devices=2 devices=/dev/sdc1,/dev/sdd1\n" ) );
 
     QCOMPARE( arrays.size(), 1 );
     QVERIFY( arrays.constFirst().readOnlyAssemblyCandidate );
@@ -105,7 +107,7 @@ void
 RaidProbeTests::ignoresDeviceCountAsMember()
 {
     const auto arrays = PartitionRaid::parseMdadmScan(
-        QStringLiteral( "ARRAY /dev/md/3 metadata=1.2 UUID=dddd level=raid1 devices=2,/dev/sde1,/dev/sdf1\n" ) );
+        QStringLiteral( "ARRAY /dev/md/3 metadata=1.2 UUID=dddd level=raid1 num-devices=2 devices=2,/dev/sde1,/dev/sdf1\n" ) );
 
     QCOMPARE( arrays.size(), 1 );
     const auto& array = arrays.constFirst();
@@ -146,6 +148,26 @@ RaidProbeTests::doesNotTreatMdstatPreambleAsArray()
     const auto arrays = PartitionRaid::parseMdstat( QStringLiteral( "Personalities : [raid1]\nunused devices: <none>\n" ) );
 
     QVERIFY( arrays.isEmpty() );
+}
+
+void RaidProbeTests::parsesReadOnlyAndMultilineMetadata()
+{
+    const auto status = PartitionRaid::parseMdstat( QStringLiteral(
+        "md0 : active (read-only) raid1 sda2[0] sdb2[1]\n  4096 blocks super 1.2 [2/2] [UU]\n" ) );
+    const auto metadata = PartitionRaid::parseMdadmScan( QStringLiteral(
+        "ARRAY /dev/md0 level=raid1 num-devices=2 metadata=1.2 UUID=1234\n"
+        "    devices=/dev/sda2,/dev/sdb2\n" ) );
+    const auto merged = PartitionRaid::mergeSnapshots( status, metadata );
+    QCOMPARE( merged.size(), 1 );
+    QCOMPARE( merged.first().members.size(), 2 );
+    QVERIFY( merged.first().supportedNativeRaid1 );
+    QVERIFY( !merged.first().readOnlyAssemblyCandidate );
+}
+void RaidProbeTests::rejectsUnknownAssemblyCount()
+{
+    const auto arrays = PartitionRaid::parseMdadmScan( QStringLiteral(
+        "ARRAY /dev/md0 level=raid1 metadata=1.2 UUID=1234 devices=/dev/sda2,/dev/sdb2\n" ) );
+    QVERIFY( !arrays.first().readOnlyAssemblyCandidate );
 }
 
 QTEST_GUILESS_MAIN( RaidProbeTests )

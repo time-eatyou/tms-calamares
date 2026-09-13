@@ -939,6 +939,8 @@ PartitionViewStep::setConfigurationMap( const QVariantMap& configurationMap )
     gs->insert( "defaultPartitionTableType", partitionTableName );
     gs->insert( "createHybridBootloaderLayout",
                 Calamares::getBool( configurationMap, "createHybridBootloaderLayout", false ) );
+    gs->insert( "showHybridBootloaderOption",
+                Calamares::getBool( configurationMap, "showHybridBootloaderOption", false ) );
 
     // Now that we have the config, we load the PartitionCoreModule in the background
     // because it could take a while. Then when it's done, we can set up the widgets

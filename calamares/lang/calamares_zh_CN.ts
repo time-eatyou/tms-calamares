@@ -845,6 +845,18 @@ The installer will quit and all changes will be lost.</source>
       <comment>@label</comment>
       <translation>启动加载器（Bootloader）位置：</translation>
     </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>Install for both UEFI and legacy BIOS boot</source>
+      <comment>@option:check</comment>
+      <translation>同时安装 UEFI 和传统 BIOS 引导</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>Automatic erase partitioning will create both required boot partitions. With manual partitioning, you must provide an EFI system partition and, on GPT disks, a BIOS boot partition.</source>
+      <comment>@info:tooltip</comment>
+      <translation>自动清除分区时会创建两种引导所需的分区。手动分区时，必须提供 EFI 系统分区；使用 GPT 磁盘时还必须提供 BIOS 引导分区。</translation>
+    </message>
   </context>
   <context>
     <name>ClearMountsJob</name>

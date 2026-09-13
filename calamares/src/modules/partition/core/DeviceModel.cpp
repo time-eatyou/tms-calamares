@@ -46,6 +46,8 @@ DeviceModel::init( const DeviceList& devices )
 {
     beginResetModel();
     m_devices = devices;
+    m_identities.clear();
+    for ( const auto* device : devices ) { m_identities.insert( device, PartitionStorage::stableIdentity( device ) ); }
     sortDevices( m_devices );
     endResetModel();
 }
@@ -143,14 +145,19 @@ DeviceModel::indexForStableIdentity( const QString& identity ) const
         return {};
     }
 
+    QModelIndex match;
     for ( int row = 0; row < m_devices.size(); ++row )
     {
-        if ( m_devices.at( row ) && PartitionStorage::stableIdentity( m_devices.at( row ) ) == identity )
+        if ( m_devices.at( row ) && m_identities.value( m_devices.at( row ) ) == identity )
         {
-            return index( row, 0 );
+            if ( match.isValid() )
+            {
+                return {}; // Cloned or otherwise ambiguous identities must never select a disk.
+            }
+            match = index( row, 0 );
         }
     }
-    return {};
+    return match;
 }
 
 void
@@ -166,6 +173,8 @@ DeviceModel::swapDevice( Device* oldDevice, Device* newDevice )
     }
 
     m_devices[ indexOfOldDevice ] = newDevice;
+    m_identities.remove( oldDevice );
+    m_identities.insert( newDevice, PartitionStorage::stableIdentity( newDevice ) );
 
     Q_EMIT dataChanged( index( indexOfOldDevice ), index( indexOfOldDevice ) );
 }
@@ -175,6 +184,7 @@ DeviceModel::addDevice( Device* device )
 {
     beginResetModel();
     m_devices << device;
+    m_identities.insert( device, PartitionStorage::stableIdentity( device ) );
     sortDevices( m_devices );
     endResetModel();
 }
@@ -184,6 +194,7 @@ DeviceModel::removeDevice( Device* device )
 {
     beginResetModel();
     m_devices.removeAll( device );
+    m_identities.remove( device );
     sortDevices( m_devices );
     endResetModel();
 }

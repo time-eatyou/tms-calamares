@@ -129,6 +129,14 @@ ChoicePage::ChoicePage( Config* config, QWidget* parent )
     m_reuseHomeCheckBox->hide();
     gs->insert( "reuseHome", false );
 
+    const bool showHybridBootloaderOption = gs->value( "showHybridBootloaderOption" ).toBool();
+    m_hybridBootloaderCheckBox->setVisible( showHybridBootloaderOption );
+    m_hybridBootloaderCheckBox->setChecked( gs->value( "createHybridBootloaderLayout" ).toBool() );
+    if ( showHybridBootloaderOption )
+    {
+        gs->insert( "installHybridGRUB", m_hybridBootloaderCheckBox->isChecked() );
+    }
+
     updateNextEnabled();
 }
 
@@ -141,6 +149,11 @@ ChoicePage::retranslate()
     m_drivesLabel->setText( tr( "Select storage de&vice:", "@label" ) );
     m_previewBeforeLabel->setText( tr( "Current:", "@label" ) );
     m_previewAfterLabel->setText( tr( "After:", "@label" ) );
+    m_hybridBootloaderCheckBox->setText( tr( "Install for both UEFI and legacy BIOS boot", "@option:check" ) );
+    m_hybridBootloaderCheckBox->setToolTip(
+        tr( "Automatic erase partitioning will create both required boot partitions. "
+            "With manual partitioning, you must provide an EFI system partition and, on GPT disks, a BIOS boot partition.",
+            "@info:tooltip" ) );
 
     updateSwapChoicesTr();
     updateChoiceButtonsTr();
@@ -193,6 +206,10 @@ ChoicePage::init( PartitionCoreModule* core )
     connect( m_encryptWidget, &EncryptWidget::stateChanged, this, &ChoicePage::onEncryptWidgetStateChanged );
     connect(
         m_reuseHomeCheckBox, Calamares::checkBoxStateChangedSignal, this, &ChoicePage::onHomeCheckBoxStateChanged );
+    connect( m_hybridBootloaderCheckBox,
+             Calamares::checkBoxStateChangedSignal,
+             this,
+             &ChoicePage::onHybridBootloaderStateChanged );
 
     ChoicePage::applyDeviceChoice();
 }
@@ -396,10 +413,8 @@ ChoicePage::restoreSelectedDevice()
         m_drivesCombo->setCurrentIndex( -1 );
         return;
     }
-    selected = m_core->deviceModel()->indexForDeviceNode( m_lastSelectedDevicePath );
-    if ( !m_lastSelectedDevicePath.isEmpty() && !selected.isValid() )
+    if ( !m_lastSelectedDevicePath.isEmpty() )
     {
-        cWarning() << "Previously selected device disappeared during a rescan:" << m_lastSelectedDevicePath;
         m_drivesCombo->setCurrentIndex( -1 );
         return;
     }
@@ -570,10 +585,10 @@ ChoicePage::applyActionChoice( InstallChoice choice )
             updateNextEnabled();
             break;
         }
-        const QString eraseDeviceNode = eraseDevice->deviceNode();
-        const auto resolveEraseDevice = [ this, eraseDeviceNode ]
+        const QString eraseDeviceIdentity = m_lastSelectedDeviceIdentity;
+        const auto resolveEraseDevice = [ this, eraseDeviceIdentity ]
         {
-            const QModelIndex index = m_core->deviceModel()->indexForDeviceNode( eraseDeviceNode );
+            const QModelIndex index = m_core->deviceModel()->indexForStableIdentity( eraseDeviceIdentity );
             return index.isValid() ? m_core->deviceModel()->deviceForIndex( index ) : nullptr;
         };
 
@@ -770,6 +785,26 @@ ChoicePage::onHomeCheckBoxStateChanged()
          && m_beforePartitionBarsView->selectionModel()->currentIndex().isValid() )
     {
         doReplaceSelectedPartition( m_beforePartitionBarsView->selectionModel()->currentIndex() );
+    }
+}
+
+void
+ChoicePage::onHybridBootloaderStateChanged()
+{
+    auto* gs = Calamares::JobQueue::instance()->globalStorage();
+    const bool enabled = m_hybridBootloaderCheckBox->isChecked();
+    gs->insert( "createHybridBootloaderLayout", enabled );
+    gs->insert( "installHybridGRUB", enabled );
+
+    // Erase mode owns the whole proposed layout, so refresh it immediately
+    // to add or remove the ESP and BIOS Boot partitions in the preview.
+    if ( m_config->installChoice() == InstallChoice::Erase )
+    {
+        onActionChanged();
+    }
+    else
+    {
+        updateNextEnabled();
     }
 }
 
@@ -1500,6 +1535,15 @@ ChoicePage::setupActions()
 #endif
 #endif
 
+    if ( SoftwareRAID::isRaidPath( currentDevice->deviceNode() ) )
+    {
+        // Existing RAID1 uses manual mount/format selection, never erase,
+        // alongside or replace (which would create a nested partition table).
+        atLeastOneCanBeReplaced = false;
+        atLeastOneCanBeResized = false;
+        isInactiveRAID = true;
+    }
+
     if ( atLeastOneCanBeReplaced )
     {
         m_replaceButton->show();
@@ -1523,7 +1567,8 @@ ChoicePage::setupActions()
     // Show erase button if:
     // 1. No partitions are mounted AND not an inactive RAID, OR
     // 2. The device contains LVM PVs (LVM setup needs special handling)
-    bool showEraseButton = ( !atLeastOneIsMounted && !isInactiveRAID ) || containsLvmPv;
+    bool showEraseButton = !SoftwareRAID::isRaidPath( currentDevice->deviceNode() )
+        && ( ( !atLeastOneIsMounted && !isInactiveRAID ) || containsLvmPv );
     
     if ( showEraseButton )
     {
@@ -1551,7 +1596,8 @@ ChoicePage::setupActions()
         m_replaceButton->hide();
     }
 
-    if ( tableType != PartitionTable::unknownTableType && !matchTableType )
+    if ( tableType != PartitionTable::unknownTableType && !matchTableType
+         && !SoftwareRAID::isRaidPath( currentDevice->deviceNode() ) )
     {
         m_messageLabel->setText( tr( "This storage device already has an operating system on it, "
                                      "but the partition table <strong>%1</strong> is different from the "

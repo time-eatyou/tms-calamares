@@ -21,10 +21,13 @@
 #
 
 import fileinput
+import json
 import os
 import re
 import shutil
 import subprocess
+import traceback
+import uuid as uuidlib
 
 import libcalamares
 
@@ -97,7 +100,7 @@ def _stable_disk_path(disk):
     if not os.path.isdir(by_id):
         raise RaidBootPlanError(f"Stable device identifiers are unavailable for RAID boot target {disk}.")
 
-    prefixes = ("wwn-", "ata-", "nvme-", "scsi-")
+    prefixes = ("wwn-", "ata-", "nvme-", "scsi-", "virtio-", "usb-")
     for name in sorted(os.listdir(by_id)):
         if not name.startswith(prefixes):
             continue
@@ -141,8 +144,7 @@ def _is_bios_boot_partition(partition):
 def _is_efi_system_partition(partition):
     parttype = str(partition.get("parttype", "")).casefold()
     filesystem = str(partition.get("fs", "")).casefold()
-    return ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b" in parttype
-            or "efi" in parttype or filesystem in ("fat32", "vfat"))
+    return parttype == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" and filesystem in ("fat32", "vfat")
 
 
 def _bios_boot_targets(disks, partitions):
@@ -165,9 +167,15 @@ def _efi_boot_directories(disks, partitions):
     if configured:
         directories = sorted(set(configured))
     else:
-        default_directory = libcalamares.globalstorage.value("efiSystemPartition")
-        directories = [default_directory] if default_directory else []
+        confirmed = libcalamares.globalstorage.value("storageRaidInstallPlan") or {}
+        directories = confirmed.get("efiDirectories", [])
+        if not directories:
+            default_directory = libcalamares.globalstorage.value("efiSystemPartition")
+            directories = [default_directory] if default_directory else []
 
+    if any(not isinstance(directory, str) or not directory.startswith("/")
+           or os.path.normpath(directory) != directory or directory == "/" for directory in directories):
+        raise RaidBootPlanError("Each ESP needs a distinct absolute mount directory.")
     if len(directories) < len(disks):
         raise RaidBootPlanError(
             "UEFI RAID1 requires one explicitly mounted, independent ESP per physical member disk.")
@@ -179,6 +187,10 @@ def _efi_boot_directories(disks, partitions):
             continue
         disk = _partition_target_disk(partition)
         if disk in disks:
+            if not partition.get("uuid"):
+                raise RaidBootPlanError("An ESP has no filesystem UUID.")
+            if disk in found or directory in found.values():
+                raise RaidBootPlanError("ESP disks and mount directories must be unique.")
             found[disk] = directory
 
     missing = [disk for disk in disks if disk not in found]
@@ -225,6 +237,20 @@ def _regenerate_target_initramfs():
     elif have_program_in_target("update-initramfs"):
         command = ["update-initramfs", "-u", "-k", "all"]
     elif have_program_in_target("mkinitcpio"):
+        config = _target_file("/etc/mkinitcpio.conf")
+        with open(config, "r", encoding="utf-8") as config_file:
+            content = config_file.read()
+        hooks = list(re.finditer(r"(?m)^HOOKS=\(([^)]*)\)", content))
+        if len(hooks) != 1:
+            raise RaidBootPlanError("Cannot safely update the target mkinitcpio HOOKS array.")
+        names = hooks[0].group(1).split()
+        if "mdadm_udev" not in names:
+            if "block" not in names:
+                raise RaidBootPlanError("The mkinitcpio block hook is missing.")
+            names.insert(names.index("block") + 1, "mdadm_udev")
+            content = content[:hooks[0].start()] + "HOOKS=(" + " ".join(names) + ")" + content[hooks[0].end():]
+            with open(config, "w", encoding="utf-8") as config_file:
+                config_file.write(content)
         command = ["mkinitcpio", "-P"]
     else:
         raise RaidBootPlanError("No supported initramfs generator is available for the RAID root.")
@@ -233,27 +259,189 @@ def _regenerate_target_initramfs():
         raise RaidBootPlanError("The target initramfs could not be regenerated with mdraid support.")
 
 
-def prepare_raid_boot_plan(fw_type, partitions):
-    array = _root_raid_array(partitions)
-    if array is None:
-        return None
-    if not (array.get("level") == "raid1" and array.get("metadata") in ("1.0", "1.1", "1.2")
-            and array.get("state") == "active" and array.get("supportedNativeRaid1")):
-        raise RaidBootPlanError("The root RAID is not a complete active native RAID1 array with supported metadata.")
-    if not array.get("uuid"):
-        raise RaidBootPlanError("The root RAID has no verified UUID.")
+def _install_raid_efi_sync(plan, partitions):
+    """Install the Arch update hook and a boot-time retry for independent ESPs."""
+    if not have_program_in_target("python3"):
+        raise RaidBootPlanError("The target needs Python 3 for persistent RAID1 ESP synchronization.")
+    efi_target, efi_grub_file, efi_boot_file = get_grub_efi_parameters()
+    entries = []
+    for directory in plan["efiDirectories"]:
+        partition = next(p for p in partitions if p.get("mountPoint") == directory)
+        entries.append({"directory": directory, "uuid": partition["uuid"],
+                        "label": efi_label(directory)})
+    if len({entry["uuid"] for entry in entries}) != len(entries):
+        raise RaidBootPlanError("Cloned ESP filesystem UUIDs cannot identify independent boot targets.")
+    config = {"entries": entries, "program": libcalamares.job.configuration["grubInstall"],
+              "target": efi_target, "grubFile": efi_grub_file, "fallbackFile": efi_boot_file}
+    config_path = _target_file("/etc/calamares-raid1-efi.json")
+    with open(config_path, "w", encoding="utf-8") as output:
+        json.dump(config, output)
+    script = _target_file("/usr/local/sbin/calamares-raid1-efi-sync")
+    os.makedirs(os.path.dirname(script), exist_ok=True)
+    with open(script, "w", encoding="utf-8") as output:
+        output.write(RAID_EFI_SYNC_SCRIPT)
+    os.chmod(script, 0o755)
+    hook = _target_file("/etc/pacman.d/hooks/95-calamares-raid1-efi.hook")
+    os.makedirs(os.path.dirname(hook), exist_ok=True)
+    with open(hook, "w", encoding="utf-8") as output:
+        output.write("[Trigger]\nOperation = Install\nOperation = Upgrade\nType = Package\nTarget = grub\n"
+                     "\n[Action]\nDescription = Update independent RAID1 EFI boot targets\n"
+                     "When = PostTransaction\nExec = /usr/local/sbin/calamares-raid1-efi-sync\n")
+    service = _target_file("/etc/systemd/system/calamares-raid1-efi-sync.service")
+    os.makedirs(os.path.dirname(service), exist_ok=True)
+    with open(service, "w", encoding="utf-8") as output:
+        output.write("[Unit]\nDescription=Synchronize independent RAID1 EFI boot targets\nAfter=local-fs.target\n"
+                     "\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/calamares-raid1-efi-sync\n"
+                     "\n[Install]\nWantedBy=multi-user.target\n")
+    wants = _target_file("/etc/systemd/system/multi-user.target.wants")
+    os.makedirs(wants, exist_ok=True)
+    link = os.path.join(wants, "calamares-raid1-efi-sync.service")
+    if not os.path.lexists(link):
+        os.symlink("../calamares-raid1-efi-sync.service", link)
 
+
+RAID_EFI_SYNC_SCRIPT = r'''#!/usr/bin/python3
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+with open("/etc/calamares-raid1-efi.json", encoding="utf-8") as source:
+    config = json.load(source)
+failed = []
+for entry in config["entries"]:
+    directory = entry["directory"]
+    try:
+        uuid = subprocess.check_output(["findmnt", "--noheadings", "--raw", "--mountpoint",
+                                        directory, "--output", "UUID"], text=True).strip()
+        if uuid != entry["uuid"]:
+            raise RuntimeError("ESP is missing or its UUID changed: " + directory)
+        subprocess.run([config["program"], "--target=" + config["target"],
+                        "--efi-directory=" + directory, "--bootloader-id=" + entry["label"],
+                        "--no-nvram", "--recheck"], check=True)
+        source = os.path.join(directory, "EFI", entry["label"], config["grubFile"])
+        destination = os.path.join(directory, "EFI", "BOOT", config["fallbackFile"])
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        shutil.copyfile(source, destination + ".new")
+        os.replace(destination + ".new", destination)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        failed.append(str(error))
+if failed:
+    print("RAID1 ESP synchronization incomplete: " + "; ".join(failed), file=sys.stderr)
+    sys.exit(1)
+'''
+
+
+def _virtual_disk_identity(system_vendor, product_name, product_uuid, path_entry):
+    vendor = system_vendor.strip().lower()
+    product = product_name.strip().lower()
+    virtual_machine = ("vmware" in vendor or "qemu" in vendor or "xen" in vendor
+                       or "parallels" in vendor
+                       or ("innotek" in vendor and "virtualbox" in product)
+                       or (vendor == "microsoft corporation" and "virtual machine" in product))
+    try:
+        machine_uuid = uuidlib.UUID(product_uuid.strip())
+    except (AttributeError, ValueError):
+        return ""
+    if not virtual_machine or machine_uuid.int == 0 or not path_entry or "/" in path_entry:
+        return ""
+    return "vm-slot:{}:{}".format(str(machine_uuid), path_entry)
+
+
+def _read_sysfs_value(path):
+    try:
+        with open(path, encoding="utf-8") as source:
+            return source.read().strip()
+    except OSError:
+        return ""
+
+
+def _live_storage_identity(node):
+    name = os.path.basename(os.path.realpath(node))
+    sys = "/sys/class/block/" + name
+    if os.path.exists(sys + "/partition"):
+        sys = os.path.dirname(os.path.realpath(sys))
+    for prefix, suffix in (("md", "/md/uuid"), ("dm", "/dm/uuid"),
+                           ("wwid", "/device/wwid"), ("wwid", "/wwid"),
+                           ("serial", "/device/serial"), ("serial", "/serial")):
+        value = _read_sysfs_value(sys + suffix)
+        if value:
+            return prefix + ":" + value
+    for prefix in ("wwn-", "ata-", "nvme-", "scsi-", "virtio-", "usb-"):
+        if not os.path.isdir("/dev/disk/by-id"):
+            break
+        for name in sorted(os.listdir("/dev/disk/by-id")):
+            if name.startswith(prefix) and os.path.realpath("/dev/disk/by-id/" + name) == os.path.realpath(node):
+                return "by-id:" + name
+    if os.path.isdir("/dev/disk/by-path"):
+        for path_entry in sorted(os.listdir("/dev/disk/by-path")):
+            if os.path.realpath("/dev/disk/by-path/" + path_entry) != os.path.realpath(node):
+                continue
+            identity = _virtual_disk_identity(
+                _read_sysfs_value("/sys/class/dmi/id/sys_vendor"),
+                _read_sysfs_value("/sys/class/dmi/id/product_name"),
+                _read_sysfs_value("/sys/class/dmi/id/product_uuid"),
+                path_entry)
+            if identity:
+                return identity
+    return ""
+
+
+def _validate_confirmed_raid(confirmed):
+    if not confirmed or not confirmed.get("uuid") or not confirmed.get("diskIdentities"):
+        raise RaidBootPlanError("There is no confirmed RAID1 installation plan.")
+    for key in ("memberIdentities", "diskIdentities"):
+        for node, identity in confirmed[key].items():
+            if not identity or _live_storage_identity(node) != identity:
+                raise RaidBootPlanError("A confirmed RAID1 device changed: " + node)
+    sys = "/sys/class/block/" + os.path.basename(os.path.realpath(confirmed["devicePath"]))
+    def read(name):
+        with open(sys + "/md/" + name, encoding="utf-8") as source:
+            return source.read().strip()
+    members = set(confirmed["memberIdentities"])
+    if (read("uuid") != confirmed["uuid"] or read("level") != "raid1"
+            or read("metadata_version") not in ("1.0", "1.1", "1.2")
+            or read("degraded") != "0" or read("sync_action") != "idle"
+            or read("array_state") not in ("active", "clean", "readonly", "read-auto")
+            or int(read("raid_disks")) != len(members)
+            or {"/dev/" + name for name in os.listdir(sys + "/slaves")} != members):
+        raise RaidBootPlanError("The RAID1 state or membership changed after confirmation.")
+    for disk, expected_table in confirmed["diskTables"].items():
+        actual_table = json.loads(check_target_env_output(["sfdisk", "--json", disk]))["partitiontable"]
+        if actual_table != expected_table:
+            raise RaidBootPlanError("A RAID1 boot partition table changed after confirmation: " + disk)
+
+
+def prepare_raid_boot_plan(fw_type, partitions):
+    root = next((p for p in partitions if p.get("mountPoint") == "/"), None)
+    if not root or not root.get("device", "").startswith("/dev/md"):
+        return None
+    confirmed = libcalamares.globalstorage.value("storageRaidInstallPlan")
+    try:
+        _validate_confirmed_raid(confirmed)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        raise RaidBootPlanError("Cannot revalidate the confirmed RAID1 boot plan: " + str(error)) from error
+    if os.path.realpath(root["device"]) != os.path.realpath(confirmed["devicePath"]):
+        raise RaidBootPlanError("The root device differs from the confirmed RAID1 plan.")
+    array = dict(devicePath=confirmed["devicePath"], uuid=confirmed["uuid"],
+                 members=list(confirmed["memberIdentities"]), level="raid1")
     disks = _raid_member_disks(array)
     plan = {"array": array, "disks": disks, "efiDirectories": []}
     if fw_type == "bios":
-        plan["biosTargets"] = _bios_boot_targets(disks, partitions)
+        plan["biosTargets"] = [_stable_disk_path(disk) for disk in confirmed["biosTargets"]]
+        if set(plan["biosTargets"]) != set(disks):
+            raise RaidBootPlanError("The BIOS boot targets differ from the confirmed RAID1 member disks.")
     elif fw_type == "efi":
         plan["efiDirectories"] = _efi_boot_directories(disks, partitions)
+        if set(plan["efiDirectories"]) != set(confirmed["efiDirectories"]):
+            raise RaidBootPlanError("The ESP directories differ from the confirmed RAID1 plan.")
     else:
         raise RaidBootPlanError("The firmware mode is unknown for the RAID boot plan.")
 
     _configure_target_mdadm(array)
     _regenerate_target_initramfs()
+    libcalamares.globalstorage.insert("storageRaidEfiLabels", {})
     libcalamares.globalstorage.insert("storageRaidBootPlan", plan)
     return plan
 
@@ -585,7 +773,7 @@ def get_efi_suffix_generator(name):
     if name.count("${") > 1:
         raise ValueError("EFI ID {!r} contains multiple generators".format(name))
     import re
-    prefix, generator_name = re.match("(.*)\${([^}]*)}$", name).groups()
+    prefix, generator_name = re.match(r"(.*)\${([^}]*)}$", name).groups()
     if generator_name not in ("SERIAL", "RANDOM", "PHRASE"):
         raise ValueError("EFI suffix {!r} is unknown".format(generator_name))
 
@@ -626,13 +814,21 @@ def efi_label(efi_directory):
     Returns a sanitized label, possibly unique, that can be
     used within @p efi_directory.
     """
+    raid_plan = libcalamares.globalstorage.value("storageRaidBootPlan")
+    labels = libcalamares.globalstorage.value("storageRaidEfiLabels") or {}
+    if raid_plan and efi_directory in labels:
+        return labels[efi_directory]
     if "efiBootloaderId" in libcalamares.job.configuration:
         efi_bootloader_id = change_efi_suffix(efi_directory, libcalamares.job.configuration["efiBootloaderId"])
     else:
         branding = libcalamares.globalstorage.value("branding")
         efi_bootloader_id = branding["bootloaderEntryName"]
 
-    return efi_bootloader_id.translate(file_name_sanitizer)
+    label = efi_bootloader_id.translate(file_name_sanitizer)
+    if raid_plan:
+        labels[efi_directory] = label
+        libcalamares.globalstorage.insert("storageRaidEfiLabels", labels)
+    return label
 
 
 def efi_word_size():
@@ -823,16 +1019,23 @@ def run_grub_install(fw_type, partitions, efi_directory, install_hybrid_grub, bo
         efi_bootloader_id = efi_label(efi_directory)
         efi_target, efi_grub_file, efi_boot_file = get_grub_efi_parameters()
 
+        efi_install_options = ["--target=" + efi_target,
+                               "--efi-directory=" + efi_directory,
+                               "--bootloader-id=" + efi_bootloader_id,
+                               "--force"]
+        # A hybrid install may be started while the live system itself was
+        # booted in legacy BIOS mode. The ESP can still be populated, but
+        # efibootmgr cannot access EFI variables in that environment. The
+        # fallback EFI/BOOT file is installed below, so no NVRAM entry is
+        # required for this case.
+        if install_hybrid_grub and libcalamares.globalstorage.value("firmwareType") != "efi":
+            efi_install_options.append("--no-nvram")
+
         if is_zfs:
             check_target_env_call(["sh", "-c", "ZPOOL_VDEV_NAME_PATH=1 " + libcalamares.job.configuration["grubInstall"]
-                                   + " --target=" + efi_target + " --efi-directory=" + efi_directory
-                                   + " --bootloader-id=" + efi_bootloader_id + " --force"])
+                                   + " " + " ".join(efi_install_options)])
         else:
-            check_target_env_call([libcalamares.job.configuration["grubInstall"],
-                                   "--target=" + efi_target,
-                                   "--efi-directory=" + efi_directory,
-                                   "--bootloader-id=" + efi_bootloader_id,
-                                   "--force"])
+            check_target_env_call([libcalamares.job.configuration["grubInstall"]] + efi_install_options)
     else:
 
         if boot_loader_install_path is None and libcalamares.globalstorage.value("bootLoader") is None and install_hybrid_grub:
@@ -845,9 +1048,12 @@ def run_grub_install(fw_type, partitions, efi_directory, install_hybrid_grub, bo
                 libcalamares.utils.warning(_("Cannot find the drive containing the EFI system partition!"))
                 return
             boot_loader_install_path = "/dev/" + boot_loader_install_path.split("\n")[1]
-        else:
+        elif boot_loader_install_path is None:
             boot_loader = libcalamares.globalstorage.value("bootLoader")
             boot_loader_install_path = boot_loader["installPath"]
+            if "stableIdentity" in boot_loader and (not boot_loader["stableIdentity"]
+                    or _live_storage_identity(boot_loader_install_path) != boot_loader["stableIdentity"]):
+                raise RaidBootPlanError("The BIOS boot disk changed after storage scanning.")
             libcalamares.utils.debug(f"boot_loader_install_path: {boot_loader_install_path}")
             if boot_loader_install_path is None:
                 libcalamares.utils.debug(f"boot_loader_install_path-none: {boot_loader_install_path}")
@@ -892,8 +1098,12 @@ def install_grub(efi_directory, fw_type, install_hybrid_grub, _raid_single=False
 
     raid_plan = None if _raid_single else libcalamares.globalstorage.value("storageRaidBootPlan")
     if raid_plan and fw_type == "efi" and len(raid_plan.get("efiDirectories", [])) > 1:
+        if not libcalamares.job.configuration.get("installEFIFallback", True):
+            raise RaidBootPlanError("RAID1 requires an EFI fallback file on every ESP.")
         for raid_efi_directory in raid_plan["efiDirectories"]:
+            _validate_confirmed_raid(libcalamares.globalstorage.value("storageRaidInstallPlan"))
             install_grub(raid_efi_directory, fw_type, install_hybrid_grub, True)
+        _install_raid_efi_sync(raid_plan, partitions)
         return
 
     if fw_type == "efi" or install_hybrid_grub:
@@ -943,6 +1153,7 @@ def install_grub(efi_directory, fw_type, install_hybrid_grub, _raid_single=False
         bios_targets = raid_plan.get("biosTargets", []) if raid_plan else []
         if bios_targets:
             for target in bios_targets:
+                _validate_confirmed_raid(libcalamares.globalstorage.value("storageRaidInstallPlan"))
                 run_grub_install("bios", partitions, efi_directory, install_hybrid_grub, target)
         else:
             run_grub_install("bios", partitions, efi_directory, install_hybrid_grub)
@@ -1085,26 +1296,25 @@ def prepare_bootloader(fw_type, install_hybrid_grub):
     :return:
     """
 
-    # Get the boot loader selection from global storage if it is set in the config file
-    try:
-        gs_name = libcalamares.job.configuration["efiBootLoaderVar"]
+    # Get the boot loader selection from global storage if it is set in the config file.
+    # A BIOS-only configuration historically omitted efiBootLoader; GRUB is the
+    # only supported BIOS path and must still be initialized explicitly.
+    gs_name = libcalamares.job.configuration.get("efiBootLoaderVar")
+    if gs_name:
         if libcalamares.globalstorage.contains(gs_name):
             efi_boot_loader = libcalamares.globalstorage.value(gs_name)
         else:
             libcalamares.utils.warning(
                 f"Specified global storage value not found in global storage")
             return None
-    except KeyError:
-        # If the conf value for using global storage is not set, use the setting from the config file.
-        try:
-            efi_boot_loader = libcalamares.job.configuration["efiBootLoader"]
-        except KeyError:
+    else:
+        efi_boot_loader = libcalamares.job.configuration.get("efiBootLoader")
+        if not efi_boot_loader:
             if fw_type == "efi" or install_hybrid_grub:
-                libcalamares.utils.warning("Configuration missing both efiBootLoader and efiBootLoaderVar on an EFI-enabled  "
+                libcalamares.utils.warning("Configuration missing both efiBootLoader and efiBootLoaderVar on an EFI-enabled "
                                            "system, bootloader not installed")
-                return
-            else:
-                pass
+                return None
+            efi_boot_loader = "grub"
 
     # If the user has selected not to install bootloader, bail out here
     if efi_boot_loader.casefold() == "none":
@@ -1116,7 +1326,7 @@ def prepare_bootloader(fw_type, install_hybrid_grub):
     if efi_boot_loader == "clr-boot-manager":
         if fw_type != "efi":
             # Grub has to be installed first on non-EFI systems
-            install_grub(efi_directory, fw_type)
+            install_grub(efi_directory, fw_type, install_hybrid_grub)
         install_clr_boot_manager()
     elif efi_boot_loader == "systemd-boot" and fw_type == "efi":
         install_systemd_boot(efi_directory)
@@ -1132,7 +1342,15 @@ def prepare_bootloader(fw_type, install_hybrid_grub):
                                  "is not supported.".format(efi_boot_loader, fw_type))
 
 
-def run():
+def install_hybrid_grub_enabled():
+    """Return the UI choice when present, otherwise the module default."""
+    install_hybrid_grub = libcalamares.globalstorage.value("installHybridGRUB")
+    if install_hybrid_grub is None:
+        install_hybrid_grub = libcalamares.job.configuration.get("installHybridGRUB", False)
+    return bool(install_hybrid_grub)
+
+
+def _run():
     """
     Starts procedure and passes 'fw_type' to other routine.
 
@@ -1142,7 +1360,7 @@ def run():
     fw_type = libcalamares.globalstorage.value("firmwareType")
     boot_loader = libcalamares.globalstorage.value("bootLoader")
 
-    install_hybrid_grub = libcalamares.job.configuration.get("installHybridGRUB", False)
+    install_hybrid_grub = install_hybrid_grub_enabled()
     efi_boot_loader = libcalamares.job.configuration.get("efiBootLoader", "")
 
     if install_hybrid_grub == True and efi_boot_loader != "grub":
@@ -1167,9 +1385,15 @@ def run():
     except RaidBootPlanError as e:
         libcalamares.utils.warning(str(e))
         return (_("RAID boot configuration error"), str(e))
+    except Exception as e:
+        details = traceback.format_exc()
+        libcalamares.utils.warning(details)
+        return (_("Bootloader script error"), "{}: {}".format(type(e).__name__, e))
 
     try:
         prepare_bootloader(fw_type, install_hybrid_grub)
+    except RaidBootPlanError as e:
+        return (_("RAID boot configuration error"), str(e))
     except subprocess.CalledProcessError as e:
         libcalamares.utils.warning(str(e))
         libcalamares.utils.debug("stdout:" + str(e.stdout))
@@ -1178,5 +1402,19 @@ def run():
                 _("The bootloader could not be installed. The installation command <pre>{!s}</pre> returned error "
                   "code {!s}.")
                 .format(e.cmd, e.returncode))
+    except Exception as e:
+        details = traceback.format_exc()
+        libcalamares.utils.warning(details)
+        return (_("Bootloader script error"), "{}: {}".format(type(e).__name__, e))
 
     return None
+
+
+def run():
+    """Run the bootloader job and always return an actionable Python error."""
+    try:
+        return _run()
+    except Exception as e:
+        details = traceback.format_exc()
+        libcalamares.utils.warning(details)
+        return (_("Bootloader script error"), "{}: {}".format(type(e).__name__, e))

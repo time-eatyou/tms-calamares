@@ -82,7 +82,7 @@ CreatePartitionTableJob::exec()
             m_device->deviceNode() )
         : false;
     if ( m_device->type() == Device::Type::SoftwareRAID_Device || m_device->type() == Device::Type::FakeRAID_Device
-         || SoftwareRAID::isRaidMember( m_device->deviceNode() ) || knownRaidMember )
+         || SoftwareRAID::isRaidMember( m_device->deviceNode() ) || SoftwareRAID::isRaidPath( m_device->deviceNode() ) || knownRaidMember )
     {
         return Calamares::JobResult::error( tr( "The installer will not create a partition table on a software RAID device." ),
                                             m_device->deviceNode() );

@@ -29,6 +29,7 @@
 #include <kpmcore/fs/filesystem.h>
 #include <kpmcore/ops/newoperation.h>
 #include <kpmcore/util/report.h>
+#include <kpmcore/jobs/job.h>
 
 #include <qcoreapplication.h>
 #include <QFileInfo>
@@ -43,7 +44,8 @@ createZfs( Partition* partition, Device* device )
 {
     const auto expected = PartitionStorage::captureExecutionIdentity( device );
     QString probeError;
-    if ( !PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "before ZFS sfdisk operation" ), &probeError ) )
+    if ( !PartitionStorage::validatePlannedDevice( expected.deviceNode, &probeError )
+         || !PartitionStorage::verifyUnused( { expected.deviceNode }, &probeError ) )
     {
         return Calamares::JobResult::error(
             QCoreApplication::translate( CreatePartitionJob::staticMetaObject.className(), "Cannot verify the target disk" ),
@@ -133,6 +135,12 @@ createZfs( Partition* partition, Device* device )
         }
     }
 
+    if ( !PartitionStorage::verifyPartition( expected.deviceNode, deviceNode, partition->firstSector(),
+         partition->length(), QString(), &probeError )
+         || !PartitionStorage::acceptVerifiedState( expected.deviceNode, &probeError ) )
+    {
+        return Calamares::JobResult::error( QStringLiteral( "Cannot verify the created ZFS partition" ), probeError );
+    }
     return Calamares::JobResult::ok();
 }
 
@@ -295,6 +303,61 @@ CreatePartitionJob::prettyStatusMessage() const
         .arg( m_device->deviceNode() );
 }
 
+namespace
+{
+class VerifyCreatedPartitionJob : public ::Job
+{
+public:
+    VerifyCreatedPartitionJob( Device& device, Partition* partition ) : m_device( device ), m_partition( partition ) {}
+    QString description() const override { return QStringLiteral( "Verify the created partition before formatting" ); }
+    bool run( Report& parent ) override
+    {
+        Report* report = jobStarted( parent );
+        const auto settle = Calamares::System::runCommand( { "udevadm", "settle", "--timeout=10" }, std::chrono::seconds( 12 ) );
+        QString reason;
+        const bool ok = settle.getExitCode() == 0
+            && PartitionStorage::matchesExecutionIdentity( &m_device, PartitionStorage::captureExecutionIdentity( &m_device ), &reason )
+            && PartitionStorage::verifyPartition( m_device.deviceNode(), m_partition->partitionPath(),
+                 m_partition->firstSector(), m_partition->length(), m_partition->type(), &reason )
+            && PartitionStorage::verifyUnused( { m_partition->partitionPath() }, &reason );
+        if ( !ok ) { cWarning() << "Refusing filesystem creation:" << reason; }
+        jobFinished( *report, ok );
+        return ok;
+    }
+private:
+    Device& m_device;
+    Partition* m_partition;
+};
+
+class VerifiedNewOperation : public NewOperation
+{
+public:
+    VerifiedNewOperation( Device& device, Partition* partition ) : NewOperation( device, partition )
+    {
+        // Insert a rejecting job at the backend's filesystem boundary. Never
+        // rely on localized job descriptions or change the backend's ownership.
+        const void* filesystemJob = createFileSystemJob();
+        for ( int i = 0; i < jobs().size(); ++i )
+        {
+            if ( static_cast< const void* >( jobs().at( i ) ) == filesystemJob )
+            {
+                jobs().insert( i, new VerifyCreatedPartitionJob( device, partition ) );
+                m_guarded = true;
+                break;
+            }
+        }
+        // Unformatted/extended partitions legitimately have no filesystem job.
+        m_guarded = m_guarded || !filesystemJob;
+    }
+    bool execute( Report& report ) override
+    {
+        return m_guarded && NewOperation::execute( report );
+    }
+private:
+    bool m_guarded = false;
+};
+}
+
 Calamares::JobResult
 CreatePartitionJob::exec()
 {
@@ -306,9 +369,9 @@ CreatePartitionJob::exec()
     }
 
     return KPMHelpers::execute(
-        NewOperation( *m_device, m_partition ),
+        VerifiedNewOperation( *m_device, m_partition ),
         tr( "The installer failed to create partition on disk '%1'.", "@info" ).arg( m_device->name() ),
-        m_device );
+        m_device, m_partition );
 }
 
 void

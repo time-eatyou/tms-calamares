@@ -49,7 +49,8 @@ removePartition( Device* device, Partition* partition )
 {
     const auto expected = PartitionStorage::captureExecutionIdentity( device );
     QString probeError;
-    if ( !PartitionStorage::probeBlockState( expected.deviceNode, QStringLiteral( "before ZFS sfdisk delete" ), &probeError ) )
+    if ( !PartitionStorage::validatePlannedDevice( expected.deviceNode, &probeError )
+         || !PartitionStorage::verifyUnused( { expected.deviceNode, partition->partitionPath() }, &probeError ) )
     {
         return Calamares::JobResult::error(
             QCoreApplication::translate( DeletePartitionJob::staticMetaObject.className(), "Cannot verify the target disk" ),
@@ -81,6 +82,11 @@ removePartition( Device* device, Partition* partition )
                                              "sfdisk reported a write, but the target disk could not be verified. "
                                              "The operation will not be retried. " )
                     + probeError );
+        }
+        if ( !PartitionStorage::verifyRemovedRange( expected.deviceNode, partition->firstSector(), partition->length(), &probeError )
+             || !PartitionStorage::acceptVerifiedState( expected.deviceNode, &probeError ) )
+        {
+            return Calamares::JobResult::error( QStringLiteral( "Cannot verify the deleted partition" ), probeError );
         }
         return Calamares::JobResult::ok();
     }
@@ -122,7 +128,7 @@ DeletePartitionJob::exec()
 
     return KPMHelpers::execute( DeleteOperation( *m_device, m_partition ),
                                 tr( "The installer failed to delete partition %1." ).arg( m_partition->devicePath() ),
-                                m_device );
+                                m_device, m_partition );
 }
 
 void

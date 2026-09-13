@@ -4,7 +4,7 @@
 _pkgname="calamares"
 pkgname="$_pkgname"
 pkgver=3.4.2
-pkgrel=8
+pkgrel=19
 pkgdesc="Distribution-independent installer framework"
 url="https://codeberg.org/Calamares/calamares"
 license=("GPL-3.0-or-later")
@@ -12,7 +12,7 @@ arch=('i686' 'x86_64')
 
 depends=(
   'kcoreaddons'
-  'kpmcore>=25.12'
+  'kpmcore'
   'mdadm'
   'parted'
   'util-linux'
@@ -32,13 +32,14 @@ makedepends=(
 
 _pkgsrc="$_pkgname"
 _pkgext="tar.gz"
+# Regenerate this local source archive with python tools/prepare-source.py before makepkg.
 source=("calamares.zip"
 "calamares_polkit"
 "49-nopasswd-calamares.rules"
 "calamares.desktop")
 
-sha256sums=('1131ad540853347a51be0e953575cf129a33dd859d10c5fb4304537c0ea643f0'
-            '45b80dea88fc7840c923de920f65e7850fd4fec9cb2341f21e5baafa7132d809'
+sha256sums=('d2ed5c72328cc472701a2a9fbb0e33c0106238885a504b600fa0a5099dd21777'
+            '8cd7a7ff7c369fb13e74ec56c6120d7291b098b8806558d26fc7727f78e6bbc5'
             '56d85ff6bf860b9559b8c9f997ad9b1002f3fccc782073760eca505e3bddd176'
             'c9f38c31882f506306a771028ee70b5cc5b8c81eca3e252502151055a43a5e6c')
 

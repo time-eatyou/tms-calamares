@@ -1117,18 +1117,29 @@ RECOVERY_LABEL = "BBTTMS Remote Maintenance"
 RECOVERY_EFI = r"\EFI\BBTTMS-Recovery\recovery.efi"
 RECOVERY_KERNEL = "boot/x86_64/vmlinuz-linux"
 RECOVERY_INITRAMFS = "boot/x86_64/initramfs-linux.img"
-RECOVERY_CHECKSUM = "x86_64/airootfs.sha512"
+RECOVERY_CHECKSUM = "recovery/x86_64/airootfs.sha512"
+RECOVERY_LEGACY_CHECKSUM = "x86_64/airootfs.sha512"
+
+
+def _resolve_recovery_layout(source):
+    manifest = (source / "recovery.sha512").read_text(encoding="ascii").splitlines()
+    if len(manifest) != 3:
+        raise RecoveryInstallError("Invalid Live recovery checksum manifest.")
+    for line, name in zip(manifest[:2], (RECOVERY_KERNEL, RECOVERY_INITRAMFS)):
+        if not re.fullmatch(r"[0-9a-f]{128}  " + re.escape(name), line):
+            raise RecoveryInstallError("Invalid Live recovery checksum manifest.")
+    if re.fullmatch(r"[0-9a-f]{128}  " + re.escape(RECOVERY_CHECKSUM), manifest[2]):
+        return RECOVERY_CHECKSUM, "recovery/x86_64/airootfs.sfs", "BBTTMS/recovery"
+    if re.fullmatch(r"[0-9a-f]{128}  " + re.escape(RECOVERY_LEGACY_CHECKSUM), manifest[2]):
+        return RECOVERY_LEGACY_CHECKSUM, "x86_64/airootfs.sfs", "BBTTMS"
+    raise RecoveryInstallError("Invalid Live recovery checksum manifest.")
 
 
 def _copy_verified_recovery(source, destination):
-    manifest_files = (RECOVERY_KERNEL, RECOVERY_INITRAMFS, RECOVERY_CHECKSUM)
-    manifest = (source / "recovery.sha512").read_text(encoding="ascii").splitlines()
-    if len(manifest) != len(manifest_files) or any(
-            not re.fullmatch(r"[0-9a-f]{128}  " + re.escape(name), line)
-            for line, name in zip(manifest, manifest_files)):
-        raise RecoveryInstallError("Invalid Live recovery checksum manifest.")
+    checksum_rel, sfs_rel, archiso_basedir = _resolve_recovery_layout(source)
+    manifest_files = (RECOVERY_KERNEL, RECOVERY_INITRAMFS, checksum_rel)
 
-    for name in (*manifest_files, "x86_64/airootfs.sfs", "recovery.sha512"):
+    for name in (*manifest_files, sfs_rel, "recovery.sha512"):
         target = destination / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, target)
@@ -1136,7 +1147,7 @@ def _copy_verified_recovery(source, destination):
     try:
         subprocess.run(["sha512sum", "--check", "--strict", "--status", "recovery.sha512"],
                        cwd=destination, check=True)
-        image_dir = destination / "x86_64"
+        image_dir = (destination / checksum_rel).parent
         if not re.fullmatch(r"[0-9a-f]{128}  airootfs\.sfs\n",
                             (image_dir / "airootfs.sha512").read_text(encoding="ascii")):
             raise RecoveryInstallError("Invalid Live SquashFS checksum file.")
@@ -1144,6 +1155,7 @@ def _copy_verified_recovery(source, destination):
                        cwd=image_dir, check=True)
     except subprocess.CalledProcessError as error:
         raise RecoveryInstallError("Live recovery payload failed SHA-512 verification.") from error
+    return archiso_basedir
 
 
 def _efi_order(efibootmgr):
@@ -1198,14 +1210,6 @@ else
     echo 'BBTTMS recovery partition is unavailable.'
 fi
 """
-    maintenance_cfg = f"""set timeout=0
-set default=0
-menuentry '{RECOVERY_LABEL}' {{
-    {search}
-    linux ($recovery)/BBTTMS/{RECOVERY_KERNEL} archisobasedir=BBTTMS archisosearchuuid={recovery_uuid} copytoram=n cow_spacesize=4G checksum=y
-    initrd ($recovery)/BBTTMS/{RECOVERY_INITRAMFS}
-}}
-"""
     efi_parent = Path(vfat_correct_case(esp_path, "EFI"))
     efi_dir = efi_parent / "BBTTMS-Recovery"
     grub_script = root / "etc/grub.d/42_bbttms_recovery"
@@ -1228,7 +1232,15 @@ menuentry '{RECOVERY_LABEL}' {{
                 mounted = True
                 if not _mount_matches_device(mount, recovery["device"]):
                     raise RecoveryInstallError("The recovery mount does not match the partition plan.")
-                _copy_verified_recovery(source, mount / "BBTTMS")
+                archiso_basedir = _copy_verified_recovery(source, mount / "BBTTMS")
+                maintenance_cfg = f"""set timeout=0
+set default=0
+menuentry '{RECOVERY_LABEL}' {{
+    {search}
+    linux ($recovery)/BBTTMS/{RECOVERY_KERNEL} archisobasedir={archiso_basedir} archisosearchuuid={recovery_uuid} copytoram=n cow_spacesize=4G checksum=y
+    initrd ($recovery)/BBTTMS/{RECOVERY_INITRAMFS}
+}}
+"""
                 config = mount / "boot/grub/grub.cfg"
                 config.parent.mkdir(parents=True, exist_ok=True)
                 config.write_text(maintenance_cfg, encoding="ascii")

@@ -22,14 +22,15 @@ def load_functions(storage, configuration, calls):
     tree = ast.parse(SOURCE.read_text())
     # Run the real function bodies without loading the Calamares application.
     body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-            or isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'RAID_EFI_SYNC_SCRIPT'
-                                                   for t in node.targets)]
+            or isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and (t.id == 'RAID_EFI_SYNC_SCRIPT' or t.id.startswith('RECOVERY_'))
+                for t in node.targets)]
     lc = SimpleNamespace(globalstorage=SimpleNamespace(value=storage.get, insert=storage.__setitem__),
                          job=SimpleNamespace(configuration=configuration),
                          utils=SimpleNamespace(debug=lambda *args: None, warning=lambda *args: None,
                                                target_env_call=lambda args: calls.append(args) or 0))
     namespace = dict(os=os, re=re, shutil=shutil, subprocess=subprocess, json=json,
-                     traceback=traceback, uuidlib=uuidlib,
+                     traceback=traceback, uuidlib=uuidlib, Path=Path, tempfile=tempfile,
                      libcalamares=lc, check_target_env_call=calls.append, _=lambda s: s)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SOURCE), 'exec'), namespace)
     return namespace
@@ -251,6 +252,88 @@ class BootloaderSafetyTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
         for label in ('A', 'B'):
             self.assertEqual((Path(self.temp.name) / label / 'EFI/BOOT/BOOTX64.EFI').read_bytes(), label.encode())
+
+    def test_resolve_recovery_layout_supports_single_and_slim_layouts(self):
+        h = '0' * 128
+        for third_line, expected in (
+            (f'{h}  x86_64/airootfs.sha512', ('x86_64/airootfs.sha512', 'x86_64/airootfs.sfs', 'BBTTMS')),
+            (f'{h}  recovery/x86_64/airootfs.sha512', ('recovery/x86_64/airootfs.sha512', 'recovery/x86_64/airootfs.sfs', 'BBTTMS/recovery')),
+        ):
+            src = Path(self.temp.name) / expected[2].replace('/', '_')
+            src.mkdir(parents=True)
+            (src / 'recovery.sha512').write_text(
+                f'{h}  boot/x86_64/vmlinuz-linux\n{h}  boot/x86_64/initramfs-linux.img\n{third_line}\n',
+                encoding='ascii')
+            self.assertEqual(self.n['_resolve_recovery_layout'](src), expected)
+
+        bad = Path(self.temp.name) / 'bad'
+        bad.mkdir()
+        (bad / 'recovery.sha512').write_text(f'{h}  boot/x86_64/vmlinuz-linux\n', encoding='ascii')
+        with self.assertRaises(self.n['RecoveryInstallError']):
+            self.n['_resolve_recovery_layout'](bad)
+
+    def test_install_grub_dispatches_recovery_across_firmware_modes(self):
+        for fw_type, hybrid, host_fw in (
+            ('efi', False, 'efi'),
+            ('efi', True, 'efi'),
+            ('bios', True, 'bios'),
+            ('bios', False, 'bios'),
+        ):
+            with self.subTest(fw_type=fw_type, hybrid=hybrid, host_fw=host_fw):
+                calls = []
+                recovery_calls = []
+                storage = {
+                    'rootMountPoint': self.temp.name,
+                    'firmwareType': host_fw,
+                    'bootLoader': {'installPath': '/dev/sda'},
+                    'partitions': [
+                        {'mountPoint': '/boot/efi', 'device': '/dev/sda1'},
+                        {'mountPoint': '/', 'device': '/dev/sda2'},
+                        {'device': '/dev/sda3', 'fs': 'ext4', 'uuid': 'u', 'claimed': True, 'recovery': True},
+                    ],
+                }
+                config = {'grubInstall': 'grub-install', 'grubCfg': '/boot/grub/grub.cfg',
+                          'installEFIFallback': False}
+                n = load_functions(storage, config, calls)
+                n['efi_label'] = lambda directory: 'BBT-TMS-OS'
+                n['get_grub_efi_parameters'] = lambda: ('x86_64-efi', 'grubx64.efi', 'BOOTX64.EFI')
+                n['run_grub_install'] = lambda mode, parts, efi_dir, hyb, target=None: calls.append((mode, hyb))
+                n['_install_live_recovery'] = lambda parts, rec, efi_dir, cfg, fw, hyb: recovery_calls.append(
+                    (rec['device'], efi_dir, cfg, fw, hyb))
+                n['install_grub']('/boot/efi', fw_type, hybrid)
+                self.assertEqual(recovery_calls, [('/dev/sda3', '/boot/efi', '/boot/grub/grub.cfg', fw_type, hybrid)])
+                expected_modes = [('efi', True), ('bios', True)] if hybrid else [(fw_type, False)]
+                self.assertEqual(calls, expected_modes)
+
+    def test_install_grub_rejects_invalid_recovery_plans(self):
+        base_parts = [
+            {'mountPoint': '/boot/efi', 'device': '/dev/sda1'},
+            {'mountPoint': '/', 'device': '/dev/sda2'},
+            {'device': '/dev/sda3', 'fs': 'ext4', 'uuid': 'u', 'claimed': True, 'recovery': True},
+        ]
+        for label, fw_type, hybrid, efi_target, extra_storage, extra_parts in (
+            ('two_recovery', 'efi', False, 'x86_64-efi', {},
+             base_parts + [{'device': '/dev/sda4', 'fs': 'ext4', 'uuid': 'u2', 'claimed': True, 'recovery': True}]),
+            ('raid_plan', 'bios', False, None, {'storageRaidBootPlan': {'biosTargets': ['/dev/sda', '/dev/sdb']}}, base_parts),
+            ('ia32_efi', 'efi', True, 'i386-efi', {}, base_parts),
+        ):
+            with self.subTest(label=label):
+                storage = {
+                    'rootMountPoint': self.temp.name,
+                    'firmwareType': fw_type,
+                    'bootLoader': {'installPath': '/dev/sda'},
+                    'partitions': extra_parts,
+                    **extra_storage,
+                }
+                config = {'grubInstall': 'grub-install', 'grubCfg': '/boot/grub/grub.cfg',
+                          'installEFIFallback': False}
+                n = load_functions(storage, config, [])
+                n['efi_label'] = lambda directory: 'BBT-TMS-OS'
+                n['get_grub_efi_parameters'] = lambda: (efi_target, 'grub.efi', 'BOOT.EFI')
+                n['run_grub_install'] = lambda *args, **kwargs: None
+                n['_validate_confirmed_raid'] = lambda plan: None
+                with self.assertRaises(n['RecoveryInstallError']):
+                    n['install_grub']('/boot/efi', fw_type, hybrid)
 
 
 if __name__ == '__main__':

@@ -4,7 +4,7 @@
 _pkgname="calamares"
 pkgname="$_pkgname"
 pkgver=3.4.2
-pkgrel=41
+pkgrel=42
 pkgdesc="Distribution-independent installer framework"
 url="https://codeberg.org/Calamares/calamares"
 license=("GPL-3.0-or-later")
@@ -38,7 +38,7 @@ source=("calamares.zip"
 "49-nopasswd-calamares.rules"
 "calamares.desktop")
 
-sha256sums=('20b9cbdc67c325d1f8c662769410cbc25aeefc3dd4b8170f082e7d62f5f0802d'
+sha256sums=('3c419fce1cb98ce8437151475f9601fd4c06a7f2eeacddf4641dce60ea6c24ae'
             'ab26f0cb1d232f89b71669e7744ed2550797ed421e1887456e62e45db2c648e6'
             '56d85ff6bf860b9559b8c9f997ad9b1002f3fccc782073760eca505e3bddd176'
             'c9f38c31882f506306a771028ee70b5cc5b8c81eca3e252502151055a43a5e6c')

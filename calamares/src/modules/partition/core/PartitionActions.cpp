@@ -391,12 +391,14 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
     const quint64 sectorSize = quint64( dev->logicalSize() );
     const auto recoveryMiB = gs->value( "recoveryPartitionMiB" ).toUInt();
     QFile efiPlatformSize( QStringLiteral( "/sys/firmware/efi/fw_platform_size" ) );
+    const bool efiPlatformSupported = !isEfi
+        || ( efiPlatformSize.open( QIODevice::ReadOnly ) && efiPlatformSize.readAll().trimmed() == "64" );
     const bool reserveRecovery = recoveryMiB > 0 && recoveryMiB <= 65536
-        && isEfi && !createHybridBootloaderLayout && partType == PartitionTable::TableType::gpt
+        && ( partType == PartitionTable::TableType::gpt || partType == PartitionTable::TableType::msdos )
         && QSysInfo::currentCpuArchitecture() == QStringLiteral( "x86_64" )
-        && core->deviceModel()->rowCount() == 1 && dev->type() == Device::Type::Disk_Device
+        && dev->type() == Device::Type::Disk_Device
         && !plannedRaidRelease
-        && efiPlatformSize.open( QIODevice::ReadOnly ) && efiPlatformSize.readAll().trimmed() == "64";
+        && efiPlatformSupported;
     qint64 lastSystemSector = lastUsableSector;
     qint64 recoveryEnd = 0;
     if ( reserveRecovery )
@@ -405,16 +407,25 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
         const qint64 recoverySectors = qint64( recoveryMiB ) * alignment;
         recoveryEnd = alignment > 0 ? ( lastUsableSector + 1 ) / alignment * alignment : 0;
         lastSystemSector = recoveryEnd - recoverySectors - 1;
-        const qint64 espSectors = Calamares::bytesToSectors( PartUtils::efiFilesystemRecommendedSize(), sectorSize );
-        const qint64 rootSectors = lastSystemSector - firstFreeSector + 1 - espSectors;
+        const qint64 biosSectors = decision.needsBiosBoot
+            ? Calamares::bytesToSectors( 8_MiB, sectorSize )
+            : 0;
+        const qint64 espSectors = decision.needsEfiSystemPartition
+            ? Calamares::bytesToSectors( PartUtils::efiFilesystemRecommendedSize(), sectorSize )
+            : 0;
+        const qint64 rootSectors = lastSystemSector - firstFreeSector + 1 - biosSectors - espSectors;
         if ( rootSectors <= 0 || quint64( rootSectors ) <= o.requiredSpaceB / sectorSize
                  || quint64( rootSectors ) - o.requiredSpaceB / sectorSize <= 600_MiB / sectorSize )
         {
             if ( error )
             {
-                *error = QCoreApplication::translate( "PartitionActions",
-                    "The disk is too small for the system, EFI and %1 MiB Live recovery partitions." )
-                             .arg( recoveryMiB );
+                *error = decision.needsEfiSystemPartition
+                    ? QCoreApplication::translate( "PartitionActions",
+                          "The disk is too small for the system, EFI and %1 MiB Live recovery partitions." )
+                          .arg( recoveryMiB )
+                    : QCoreApplication::translate( "PartitionActions",
+                          "The disk is too small for the system and %1 MiB Live recovery partitions." )
+                          .arg( recoveryMiB );
             }
             return false;
         }

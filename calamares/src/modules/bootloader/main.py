@@ -1174,17 +1174,35 @@ def _mount_matches_device(path, device):
     return major_minor == f"{os.major(dev)}:{os.minor(dev)}"
 
 
-def _install_live_recovery(partitions, recovery, efi_directory, grub_cfg):
+def _install_live_recovery(partitions, recovery, efi_directory, grub_cfg, fw_type="efi", install_hybrid_grub=False):
     source = libcalamares.job.configuration.get("recoveryImageDirectory")
     if not source or not os.path.isabs(source):
         raise RecoveryInstallError("Missing absolute path to the ISO Live recovery image.")
     source = Path(source)
     root = Path(libcalamares.globalstorage.value("rootMountPoint"))
-    esp = next(p for p in partitions if p["mountPoint"] == efi_directory)
-    disk = _target_parent_disk(esp["device"])
-    if recovery.get("fs") != "ext4" or not recovery.get("claimed") or (
-            _target_parent_disk(recovery["device"]) != disk):
-        raise RecoveryInstallError("The recovery filesystem and EFI partition are not on the planned disk.")
+
+    use_efi = (fw_type == "efi" or bool(install_hybrid_grub))
+    host_fw = libcalamares.globalstorage.value("firmwareType") or fw_type
+    write_nvram = use_efi and host_fw == "efi"
+
+    if use_efi:
+        if not efi_directory:
+            efi_directory = "/boot/efi"
+        esp = next((p for p in partitions if p.get("mountPoint") == efi_directory), None)
+        if esp is None:
+            raise RecoveryInstallError("Could not find the EFI system partition in the partition plan.")
+        disk = _target_parent_disk(esp["device"])
+        if recovery.get("fs") != "ext4" or not recovery.get("claimed") or (
+                _target_parent_disk(recovery["device"]) != disk):
+            raise RecoveryInstallError("The recovery filesystem and EFI partition are not on the planned disk.")
+    else:
+        root_part = next((p for p in partitions if p.get("mountPoint") == "/"), None)
+        if root_part is None:
+            raise RecoveryInstallError("Could not find the root partition in the partition plan.")
+        disk = _target_parent_disk(root_part["device"])
+        if recovery.get("fs") != "ext4" or not recovery.get("claimed") or (
+                _target_parent_disk(recovery["device"]) != disk):
+            raise RecoveryInstallError("The recovery filesystem and root partition are not on the planned disk.")
 
     recovery_uuid = recovery.get("uuid", "")
     actual_uuid = subprocess.check_output(
@@ -1192,16 +1210,23 @@ def _install_live_recovery(partitions, recovery, efi_directory, grub_cfg):
     if (not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", recovery_uuid)
             or actual_uuid != recovery_uuid):
         raise RecoveryInstallError("The recovery filesystem UUID does not match the partition plan.")
-    esp_path = root / efi_directory.lstrip("/")
-    if not _mount_matches_device(esp_path, esp["device"]):
-        raise RecoveryInstallError("The target EFI mount does not match the partition plan.")
-    esp_number = subprocess.check_output(
-        ["lsblk", "-nro", "PARTN", esp["device"]], text=True).strip()
-    if not esp_number.isdecimal():
-        raise RecoveryInstallError("Could not determine the target EFI partition number.")
+
+    efi_dir = None
+    esp_number = None
+    if use_efi:
+        esp_path = root / efi_directory.lstrip("/")
+        if not _mount_matches_device(esp_path, esp["device"]):
+            raise RecoveryInstallError("The target EFI mount does not match the partition plan.")
+        esp_number = subprocess.check_output(
+            ["lsblk", "-nro", "PARTN", esp["device"]], text=True).strip()
+        if not esp_number.isdecimal():
+            raise RecoveryInstallError("Could not determine the target EFI partition number.")
+        efi_parent = Path(vfat_correct_case(esp_path, "EFI"))
+        efi_dir = efi_parent / "BBTTMS-Recovery"
 
     search = f"search --no-floppy --fs-uuid --set=recovery {recovery_uuid}"
     load_config = f"""insmod part_gpt
+insmod part_msdos
 insmod ext2
 insmod search_fs_uuid
 if {search}; then
@@ -1210,8 +1235,6 @@ else
     echo 'BBTTMS recovery partition is unavailable.'
 fi
 """
-    efi_parent = Path(vfat_correct_case(esp_path, "EFI"))
-    efi_dir = efi_parent / "BBTTMS-Recovery"
     grub_script = root / "etc/grub.d/42_bbttms_recovery"
     output = root / grub_cfg.lstrip("/")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1233,7 +1256,11 @@ fi
                 if not _mount_matches_device(mount, recovery["device"]):
                     raise RecoveryInstallError("The recovery mount does not match the partition plan.")
                 archiso_basedir = _copy_verified_recovery(source, mount / "BBTTMS")
-                maintenance_cfg = f"""set timeout=0
+                maintenance_cfg = f"""insmod part_gpt
+insmod part_msdos
+insmod ext2
+insmod search_fs_uuid
+set timeout=0
 set default=0
 menuentry '{RECOVERY_LABEL}' {{
     {search}
@@ -1250,17 +1277,18 @@ menuentry '{RECOVERY_LABEL}' {{
                     subprocess.run(["umount", "--", str(mount)], check=True)
                 mount.rmdir()
 
-            embedded = stage / "embedded.cfg"
-            embedded.write_text(load_config, encoding="ascii")
-            subprocess.run(["grub-script-check", str(embedded)], check=True)
-            efi_file = stage / "recovery.efi"
-            subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi",
-                            "--modules=part_gpt ext2 search_fs_uuid configfile linux normal",
-                            "-o", str(efi_file),
-                            f"boot/grub/grub.cfg={embedded}"], check=True)
-            efi_dir.mkdir()
-            published_efi = True
-            shutil.copyfile(efi_file, efi_dir / "recovery.efi")
+            if use_efi:
+                embedded = stage / "embedded.cfg"
+                embedded.write_text(load_config, encoding="ascii")
+                subprocess.run(["grub-script-check", str(embedded)], check=True)
+                efi_file = stage / "recovery.efi"
+                subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi",
+                                "--modules=part_gpt part_msdos ext2 search_fs_uuid configfile linux normal",
+                                "-o", str(efi_file),
+                                f"boot/grub/grub.cfg={embedded}"], check=True)
+                efi_dir.mkdir()
+                published_efi = True
+                shutil.copyfile(efi_file, efi_dir / "recovery.efi")
 
         with grub_script.open("x", encoding="ascii") as script:
             published_script = True
@@ -1273,17 +1301,18 @@ menuentry '{RECOVERY_LABEL}' {{
             if f"menuentry '{RECOVERY_LABEL}'" not in staged_cfg.read_text(encoding="utf-8"):
                 raise RecoveryInstallError("GRUB did not include the verified Live recovery entry.")
 
-            order, before = _efi_order(efibootmgr)
-            result = subprocess.run(
-                [efibootmgr, "--create-only", "--disk", disk, "--part", esp_number,
-                 "--label", RECOVERY_LABEL, "--loader", RECOVERY_EFI], capture_output=True, text=True)
-            _, after = _efi_order(efibootmgr)
-            created = [number for number in after.keys() - before.keys() if after[number] == RECOVERY_LABEL]
-            if len(created) == 1:
-                entry = created[0]
-            if result.returncode or entry is None:
-                raise RecoveryInstallError("Could not create the UEFI maintenance entry. " + result.stderr.strip())
-            subprocess.run([efibootmgr, "--bootorder", f"{order},{entry}"], check=True)
+            if write_nvram:
+                order, before = _efi_order(efibootmgr)
+                result = subprocess.run(
+                    [efibootmgr, "--create-only", "--disk", disk, "--part", esp_number,
+                     "--label", RECOVERY_LABEL, "--loader", RECOVERY_EFI], capture_output=True, text=True)
+                _, after = _efi_order(efibootmgr)
+                created = [number for number in after.keys() - before.keys() if after[number] == RECOVERY_LABEL]
+                if len(created) == 1:
+                    entry = created[0]
+                if result.returncode or entry is None:
+                    raise RecoveryInstallError("Could not create the UEFI maintenance entry. " + result.stderr.strip())
+                subprocess.run([efibootmgr, "--bootorder", f"{order},{entry}"], check=True)
             staged_cfg.replace(output)
     except Exception:
         if entry is not None:
@@ -1322,6 +1351,7 @@ def install_grub(efi_directory, fw_type, install_hybrid_grub, _raid_single=False
         _install_raid_efi_sync(raid_plan, partitions)
         return
 
+    efi_target = None
     if fw_type == "efi" or install_hybrid_grub:
         libcalamares.utils.debug("Bootloader: grub (efi)")
         libcalamares.utils.debug(f"install_hybrid_grub: {install_hybrid_grub}")
@@ -1377,9 +1407,10 @@ def install_grub(efi_directory, fw_type, install_hybrid_grub, _raid_single=False
     grub_cfg = libcalamares.job.configuration["grubCfg"]
     recovery = [p for p in partitions if p.get("recovery")]
     if recovery:
-        if len(recovery) != 1 or fw_type != "efi" or install_hybrid_grub or raid_plan or efi_target != "x86_64-efi":
+        use_efi = (fw_type == "efi" or bool(install_hybrid_grub))
+        if len(recovery) != 1 or raid_plan or (use_efi and efi_target != "x86_64-efi"):
             raise RecoveryInstallError("Invalid partition or firmware plan for independent Live recovery.")
-        _install_live_recovery(partitions, recovery[0], efi_directory, grub_cfg)
+        _install_live_recovery(partitions, recovery[0], efi_directory, grub_cfg, fw_type, install_hybrid_grub)
     else:
         run_grub_mkconfig(partitions, grub_cfg)
 

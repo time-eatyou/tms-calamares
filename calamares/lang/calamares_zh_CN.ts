@@ -857,6 +857,91 @@ The installer will quit and all changes will be lost.</source>
       <comment>@info:tooltip</comment>
       <translation>自动清除分区时会创建两种引导所需的分区。手动分区时，必须提供 EFI 系统分区；使用 GPT 磁盘时还必须提供 BIOS 引导分区。</translation>
     </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>This RAID1 was created from the two selected disks. Automatic installation will format the array and use the independent boot partitions reserved on both disks.</source>
+      <translation>此 RAID1 由选定的两块磁盘创建。自动安装将格式化阵列，并使用两块磁盘上分别预留的引导分区。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>This is an existing RAID1 array. Select one of its member disks to dismantle it for a single-disk installation, or use “Select two disks for RAID1” to rebuild a two-disk array.</source>
+      <translation>这是已有的 RAID1 阵列。请选择其中一块成员盘以拆除阵列并进行单盘安装，或使用“选择两块磁盘组建 RAID1”重新创建双盘阵列。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>This RAID array is not in a supported complete RAID1 state. Only manual inspection is allowed.</source>
+      <translation>此 RAID 阵列不是受支持的完整 RAID1 状态，只允许手动检查。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>&lt;strong&gt;Install on RAID1&lt;/strong&gt;&lt;br/&gt;Preserve the array and replace its direct filesystem.</source>
+      <translation>&lt;strong&gt;安装到 RAID1&lt;/strong&gt;&lt;br/&gt;使用选定的两块成员盘及其预留引导分区。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>Select two disks for RAID1</source>
+      <translation>选择两块磁盘组建 RAID1</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>RAID member disk</source>
+      <translation>RAID 阵列成员盘</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>%1 is a member disk of %2 %3. If confirmed, no disk operation will run yet. When installation starts, the installer will stop the array, clear RAID metadata from all members, and automatically partition %1 as a single installation disk. Continue?</source>
+      <translation>%1 是 %2 阵列 %3 的成员盘。确认后暂不执行任何磁盘操作；开始安装时，安装程序才会停止该阵列、清除所有成员盘的 RAID 元数据，并把 %1 作为单块安装盘自动分区。是否确认选择？</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>RAID selection could not be prepared</source>
+      <translation>无法准备 RAID 成员盘选择</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>Select exactly two physical disks. Both disks will be erased. The smaller disk determines RAID1 capacity.</source>
+      <translation>请选择恰好两块物理磁盘。两块磁盘都会被清空，RAID1 容量由较小的磁盘决定。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>Select one disk instead</source>
+      <translation>请改为选择一块磁盘</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>RAID1 requires exactly two disks. Otherwise, only one installation disk may be selected.</source>
+      <translation>RAID1 必须选择恰好两块磁盘；否则只能选择一块安装盘。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>Create RAID1</source>
+      <translation>创建 RAID1</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>Combine %1 and %2 as RAID1? No disk operation will run yet. When installation starts, both selected disks will be erased, any RAID1 arrays they belong to will be dismantled, and a new RAID1 will be created.</source>
+      <translation>是否将 %1 和 %2 组合为 RAID1？现在不会执行磁盘操作；开始安装时才会清空两块磁盘、拆除它们当前所属的 RAID1 阵列，并创建新的 RAID1。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>RAID1 not selected</source>
+      <translation>未选择 RAID1</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>Without RAID1, only one installation disk may be selected.</source>
+      <translation>不创建 RAID1 时，只能选择一块安装盘。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>RAID1 could not be prepared</source>
+      <translation>无法准备 RAID1 创建计划</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/ChoicePage.cpp"/>
+      <source>RAID1 creation is planned for %1 and %2. The disks will remain unchanged until installation starts.</source>
+      <translation>已计划使用 %1 和 %2 创建 RAID1。开始安装前磁盘不会发生变化。</translation>
+    </message>
   </context>
   <context>
     <name>ClearMountsJob</name>
@@ -1794,6 +1879,12 @@ The installer will quit and all changes will be lost.</source>
       <source>Setting up mount points…</source>
       <comment>@status</comment>
       <translation>正在设置挂载点…</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/jobs/FillGlobalStorageJob.cpp"/>
+      <source>Create software RAID1 from &lt;strong&gt;%1&lt;/strong&gt;, then install on its %2 root filesystem. Disk changes start only after installation is confirmed.</source>
+      <comment>@info</comment>
+      <translation>使用 &lt;strong&gt;%1&lt;/strong&gt; 创建软件 RAID1，并安装到其 %2 根文件系统。只有确认开始安装后才会更改磁盘。</translation>
     </message>
   </context>
   <context>
@@ -3271,6 +3362,46 @@ The installer will quit and all changes will be lost.</source>
       <location filename="../src/modules/partition/gui/PartitionPage.cpp" line="263"/>
       <source>The partition table on %1 already has %2 primary partitions, and no more can be added. Please remove one primary partition and add an extended partition, instead.</source>
       <translation>％1上的分区表已经有％2个主分区，并且不能再添加。请删除一个主分区并添加扩展分区。</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/PartitionPage.ui"/>
+      <source>Plan RAID dismantling for this disk</source>
+      <translation>为此磁盘计划拆除 RAID</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/PartitionPage.cpp"/>
+      <source>Plan software RAID dismantling</source>
+      <translation>计划拆除软件 RAID</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/PartitionPage.cpp"/>
+      <source>This records a plan to stop the RAID1 containing %1 and clear RAID metadata from every member. No disk operation runs now; the plan runs only after installation starts. Continue?</source>
+      <translation>此操作只记录停止包含 %1 的 RAID1 并清除全部成员 RAID 元数据的计划。现在不会执行磁盘操作，只有开始安装后才会执行。是否继续？</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/PartitionPage.cpp"/>
+      <source>Confirm RAID destruction</source>
+      <translation>确认销毁 RAID</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/PartitionPage.cpp"/>
+      <source>Type the selected disk path %1 to confirm:</source>
+      <translation>请输入所选磁盘路径 %1 以确认：</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/PartitionPage.cpp"/>
+      <source>RAID was not dismantled</source>
+      <translation>未拆除 RAID</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/PartitionPage.cpp"/>
+      <source>RAID dismantling planned</source>
+      <translation>已记录 RAID 拆除计划</translation>
+    </message>
+    <message>
+      <location filename="../src/modules/partition/gui/PartitionPage.cpp"/>
+      <source>%1 remains unchanged. Its member %2 will only be released when installation starts. Use automatic partitioning to configure the member disk for installation.</source>
+      <translation>%1 当前保持不变，只有开始安装后才会释放其成员盘 %2。请使用自动分区配置该成员盘进行安装。</translation>
     </message>
   </context>
   <context>
@@ -5419,6 +5550,52 @@ ls -l /home
       <location filename="../src/modules/welcomeq/welcomeq-qt6.qml" line="103"/>
       <source>Donate</source>
       <translation>捐赠</translation>
+    </message>
+  </context>
+  <context>
+    <name>DeferredRaidDismantleJob</name>
+    <message>
+      <source>Dismantle RAID for %1</source>
+      <translation>为 %1 拆除 RAID 阵列</translation>
+    </message>
+    <message>
+      <source>The planned RAID operation is unavailable.</source>
+      <translation>计划的 RAID 操作不可用。</translation>
+    </message>
+    <message>
+      <source>The RAID array could not be dismantled.</source>
+      <translation>无法拆除 RAID 阵列。</translation>
+    </message>
+  </context>
+  <context>
+    <name>DeferredRaid1CreateJob</name>
+    <message>
+      <source>Create the planned RAID1 array</source>
+      <translation>创建已计划的 RAID1 阵列</translation>
+    </message>
+    <message>
+      <source>The planned RAID1 operation is unavailable.</source>
+      <translation>计划的 RAID1 操作不可用。</translation>
+    </message>
+    <message>
+      <source>A planned RAID1 disk changed: %1</source>
+      <translation>计划中的 RAID1 磁盘已发生变化：%1</translation>
+    </message>
+    <message>
+      <source>The planned RAID1 array could not be created.</source>
+      <translation>无法创建计划中的 RAID1 阵列。</translation>
+    </message>
+    <message>
+      <source>Unsupported RAID1 root filesystem: %1</source>
+      <translation>不支持的 RAID1 根文件系统：%1</translation>
+    </message>
+    <message>
+      <source>The RAID1 root filesystem could not be created.</source>
+      <translation>无法创建 RAID1 根文件系统。</translation>
+    </message>
+    <message>
+      <source>The created RAID1 state could not be verified.</source>
+      <translation>无法验证已创建的 RAID1 状态。</translation>
     </message>
   </context>
 </TS>

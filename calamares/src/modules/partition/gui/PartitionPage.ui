@@ -86,9 +86,19 @@ SPDX-License-Identifier: GPL-3.0-or-later
    <item>
     <layout class="QHBoxLayout" name="horizontalLayout">
      <item>
-      <widget class="QPushButton" name="newPartitionTableButton">
+     <widget class="QPushButton" name="newPartitionTableButton">
        <property name="text">
         <string>New Partition &amp;Table</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="dismantleRaidButton">
+       <property name="visible">
+        <bool>false</bool>
+       </property>
+       <property name="text">
+        <string>Plan RAID dismantling for this disk</string>
        </property>
       </widget>
      </item>

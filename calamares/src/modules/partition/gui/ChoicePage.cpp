@@ -25,6 +25,7 @@
 #include "core/PartitionCoreModule.h"
 #include "core/PartitionInfo.h"
 #include "core/PartitionModel.h"
+#include "core/RaidProbe.h"
 #include "gui/BootInfoWidget.h"
 #include "gui/DeviceInfoWidget.h"
 #include "gui/PartitionBarsView.h"
@@ -52,10 +53,18 @@
 #include <QBoxLayout>
 #include <QButtonGroup>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QFutureWatcher>
 #include <QLabel>
+#include <QListWidget>
 #include <QListView>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
 
 using Calamares::Partition::findPartitionByPath;
@@ -109,6 +118,9 @@ ChoicePage::ChoicePage( Config* config, QWidget* parent )
 
     m_drivesLayout->addWidget( m_drivesCombo );
 
+    m_createRaid1Button = new QPushButton( this );
+    m_drivesLayout->addWidget( m_createRaid1Button );
+
     m_deviceInfoWidget = new DeviceInfoWidget;
     m_drivesLayout->addWidget( m_deviceInfoWidget );
     m_drivesLayout->addStretch();
@@ -147,6 +159,7 @@ ChoicePage::retranslate()
 {
     retranslateUi( this );
     m_drivesLabel->setText( tr( "Select storage de&vice:", "@label" ) );
+    m_createRaid1Button->setText( tr( "Select two disks for RAID1", "@action" ) );
     m_previewBeforeLabel->setText( tr( "Current:", "@label" ) );
     m_previewAfterLabel->setText( tr( "After:", "@label" ) );
     m_hybridBootloaderCheckBox->setText( tr( "Install for both UEFI and legacy BIOS boot", "@option:check" ) );
@@ -203,6 +216,8 @@ ChoicePage::init( PartitionCoreModule* core )
     setModelToComboBox( m_drivesCombo, core->deviceModel() );
 
     connect( m_drivesCombo, qOverload< int >( &QComboBox::currentIndexChanged ), this, &ChoicePage::applyDeviceChoice );
+    connect( m_drivesCombo, qOverload< int >( &QComboBox::activated ), this, &ChoicePage::onDriveActivated );
+    connect( m_createRaid1Button, &QPushButton::clicked, this, &ChoicePage::onCreateRaid1Clicked );
     connect( m_encryptWidget, &EncryptWidget::stateChanged, this, &ChoicePage::onEncryptWidgetStateChanged );
     connect(
         m_reuseHomeCheckBox, Calamares::checkBoxStateChangedSignal, this, &ChoicePage::onHomeCheckBoxStateChanged );
@@ -504,14 +519,21 @@ ChoicePage::continueApplyDeviceChoice()
     setupActions();
 
     const QString currentDevicePath = currd->deviceNode();
+    syncBootLoaderWithSelectedDevice();
     cDebug() << "Previous device" << m_lastSelectedDevicePath << "new device" << currentDevicePath;
     const QString currentDeviceIdentity = PartitionStorage::stableIdentity( currd );
     if ( m_lastSelectedDeviceIdentity != currentDeviceIdentity || m_lastSelectedDevicePath != currentDevicePath )
     {
+        m_previousSelectedDeviceIdentity = m_lastSelectedDeviceIdentity;
         m_lastSelectedDeviceIndex = m_drivesCombo->currentIndex();
         m_lastSelectedDevicePath = currentDevicePath;
         m_lastSelectedDeviceIdentity = currentDeviceIdentity;
-        m_config->setInstallChoice( m_config->initialInstallChoice() );
+        const bool isRaid = SoftwareRAID::isRaidPath( currentDevicePath );
+        // RAID installation must be an explicit choice. Never inherit the
+        // distribution's ordinary-disk default erase action.
+        m_config->setSwapChoice( isRaid ? Config::SwapChoice::NoSwap : m_config->initialSwapChoice() );
+        m_config->setInstallChoice(
+            ( m_storageTransition || isRaid ) ? InstallChoice::NoChoice : m_config->initialInstallChoice() );
         checkInstallChoiceRadioButton( m_config->installChoice() );
     }
 
@@ -519,9 +541,263 @@ ChoicePage::continueApplyDeviceChoice()
     Q_EMIT deviceChosen();
 }
 
+namespace
+{
+QString
+raidMemberDisk( const QString& member )
+{
+    const QString sys = QStringLiteral( "/sys/class/block/" ) + QFileInfo( member ).fileName();
+    if ( !QFile::exists( sys + QStringLiteral( "/partition" ) ) )
+    {
+        return member;
+    }
+    const QString parent = QFileInfo( QFileInfo( sys ).canonicalFilePath() ).dir().dirName();
+    return parent.isEmpty() ? QString() : QStringLiteral( "/dev/" ) + parent;
+}
+
+QVariantMap
+raidForDisk( const QString& disk )
+{
+    auto* queue = Calamares::JobQueue::instance();
+    if ( !queue || !queue->globalStorage() )
+    {
+        return {};
+    }
+    for ( const QVariant& entry : queue->globalStorage()->value( "storageRaidSnapshot" ).toList() )
+    {
+        const QVariantMap array = entry.toMap();
+        for ( const QString& member : array.value( "members" ).toStringList() )
+        {
+            if ( raidMemberDisk( member ) == disk )
+            {
+                return array;
+            }
+        }
+    }
+    return {};
+}
+}
+
+void
+ChoicePage::selectDeviceAndApplyAutomaticPartitioning( const QString& devicePath )
+{
+    const QModelIndex refreshed = m_core->deviceModel()->indexForDeviceNode( devicePath );
+    if ( !refreshed.isValid() )
+    {
+        QMessageBox::critical( this,
+                               tr( "Storage device unavailable" ),
+                               tr( "The prepared storage device did not appear after rescanning: %1" ).arg( devicePath ) );
+        return;
+    }
+    m_drivesCombo->setCurrentIndex( refreshed.row() );
+    if ( selectedDevice() )
+    {
+        m_lastSelectedDevicePath = selectedDevice()->deviceNode();
+        m_lastSelectedDeviceIdentity = PartitionStorage::stableIdentity( selectedDevice() );
+    }
+    m_config->setSwapChoice( SoftwareRAID::isRaidPath( devicePath ) ? Config::SwapChoice::NoSwap
+                                                                    : m_config->initialSwapChoice() );
+    m_eraseButton->setChecked( true );
+}
+
+void
+ChoicePage::onDriveActivated( int index )
+{
+    Q_UNUSED( index )
+    if ( m_storageTransition )
+    {
+        return;
+    }
+    Device* device = selectedDevice();
+    if ( !device || device->type() != Device::Type::Disk_Device )
+    {
+        return;
+    }
+    const QString disk = device->deviceNode();
+    const QVariantMap array = raidForDisk( disk );
+    if ( array.isEmpty() )
+    {
+        auto* storage = Calamares::JobQueue::instance()->globalStorage();
+        storage->remove( "storageDeferredRaidDismantle" );
+        storage->remove( "storageDeferredRaidDismantleDisk" );
+        storage->remove( "storageDeferredRaidDismantledDisk" );
+        storage->remove( "storageDeferredRaid1Create" );
+        return;
+    }
+    auto* storage = Calamares::JobQueue::instance()->globalStorage();
+    QString imsmReason;
+    const QVariantMap imsmPlan = PartitionRaid::singleDiskImsmReleasePlan(
+        storage->value( "storageRaidSnapshot" ).toList(), disk, &imsmReason );
+    const QString warningText = !imsmPlan.isEmpty()
+        ? tr( "%1 is the sole visible member of a degraded IMSM RAID1. If confirmed, no disk operation will run yet. "
+              "When installation starts, the installer will release mounts and LVM on %2, stop the volume and IMSM "
+              "container in order, recheck %1, clear IMSM metadata only from %1, and partition it automatically. Continue?" )
+              .arg( disk, imsmPlan.value( "releaseNode" ).toString() )
+        : tr( "%1 is a member disk of %2 %3. If confirmed, no disk operation will run yet. When installation starts, "
+              "the installer will stop the array, clear RAID metadata from all members, and automatically partition %1 "
+              "as a single installation disk. Continue?" )
+              .arg( disk,
+                    array.value( "level" ).toString().isEmpty()
+                        ? QStringLiteral( "RAID" )
+                        : array.value( "level" ).toString().toUpper(),
+                    array.value( "devicePath" ).toString() );
+    const auto answer = QMessageBox::warning(
+        this,
+        tr( "RAID member disk" ),
+        warningText,
+        QMessageBox::Yes | QMessageBox::Cancel,
+        QMessageBox::Cancel );
+    if ( answer != QMessageBox::Yes )
+    {
+        const QModelIndex previous = m_core->deviceModel()->indexForStableIdentity( m_previousSelectedDeviceIdentity );
+        if ( previous.isValid() )
+        {
+            m_drivesCombo->setCurrentIndex( previous.row() );
+        }
+        return;
+    }
+
+    m_storageTransition = true;
+    if ( m_core->isDirty() )
+    {
+        // Keep the PartitionModel instances owned by the preview views alive.
+        // A full revert() deletes every DeviceInfo (and its PartitionModel)
+        // before the views have been rebound, so the signals emitted below can
+        // dereference a stale selection model. Reverting devices in place
+        // discards the preview while preserving the models' lifetime.
+        m_core->revertAllDevices();
+    }
+    QString oldArray;
+    QString error;
+    if ( !m_core->dismantleRaidForDisk( disk, &oldArray, &error, true ) )
+    {
+        m_storageTransition = false;
+        QMessageBox::critical( this, tr( "RAID selection could not be prepared" ), error );
+        return;
+    }
+    Calamares::JobQueue::instance()->globalStorage()->remove( "storageDeferredRaid1Create" );
+    selectDeviceAndApplyAutomaticPartitioning( disk );
+    m_storageTransition = false;
+}
+
+void
+ChoicePage::onCreateRaid1Clicked()
+{
+    if ( m_storageTransition )
+    {
+        return;
+    }
+
+    QDialog dialog( this );
+    dialog.setWindowTitle( tr( "Select two disks for RAID1" ) );
+    auto* layout = new QVBoxLayout( &dialog );
+    auto* explanation = new QLabel(
+        tr( "Select exactly two physical disks. Both disks will be erased. The smaller disk determines RAID1 capacity." ),
+        &dialog );
+    explanation->setWordWrap( true );
+    layout->addWidget( explanation );
+    auto* list = new QListWidget( &dialog );
+    list->setSelectionMode( QAbstractItemView::MultiSelection );
+    for ( int row = 0; row < m_core->deviceModel()->rowCount(); ++row )
+    {
+        const QModelIndex index = m_core->deviceModel()->index( row, 0 );
+        Device* device = m_core->deviceModel()->deviceForIndex( index );
+        if ( !device || device->type() != Device::Type::Disk_Device )
+        {
+            continue;
+        }
+        auto* item = new QListWidgetItem( m_core->deviceModel()->data( index, Qt::DisplayRole ).toString(), list );
+        item->setData( Qt::UserRole, device->deviceNode() );
+        if ( selectedDevice() && selectedDevice()->deviceNode() == device->deviceNode() )
+        {
+            item->setSelected( true );
+        }
+    }
+    layout->addWidget( list );
+    auto* buttons = new QDialogButtonBox( QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog );
+    connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
+    connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
+    layout->addWidget( buttons );
+    if ( dialog.exec() != QDialog::Accepted )
+    {
+        return;
+    }
+    QStringList disks;
+    for ( const QListWidgetItem* item : list->selectedItems() )
+    {
+        disks.append( item->data( Qt::UserRole ).toString() );
+    }
+    if ( disks.size() != 2 )
+    {
+        QMessageBox::information( this,
+                                  tr( "Select one disk instead" ),
+                                  tr( "RAID1 requires exactly two disks. Otherwise, only one installation disk may be selected." ) );
+        return;
+    }
+    const auto answer = QMessageBox::warning(
+        this,
+        tr( "Create RAID1" ),
+        tr( "Combine %1 and %2 as RAID1? No disk operation will run yet. When installation starts, both selected "
+            "disks will be erased, any RAID1 arrays they belong to will be dismantled, and a new RAID1 will be created." )
+            .arg( disks.at( 0 ), disks.at( 1 ) ),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No );
+    if ( answer != QMessageBox::Yes )
+    {
+        QMessageBox::information( this,
+                                  tr( "RAID1 not selected" ),
+                                  tr( "Without RAID1, only one installation disk may be selected." ) );
+        return;
+    }
+
+    m_storageTransition = true;
+    if ( m_core->isDirty() )
+    {
+        // See onDriveActivated(): the RAID choice is still only a plan, and
+        // the existing view models must survive while the dirty preview is
+        // discarded.
+        m_core->revertAllDevices();
+    }
+    QString array;
+    QString error;
+    auto* storage = Calamares::JobQueue::instance()->globalStorage();
+    storage->insert( "storageDeferredRaid1FilesystemChoice", m_config->eraseFsType() );
+    if ( !m_core->createRaid1ForDisks( disks, &array, &error, true ) )
+    {
+        storage->remove( "storageDeferredRaid1FilesystemChoice" );
+        m_storageTransition = false;
+        QMessageBox::critical( this, tr( "RAID1 could not be prepared" ), error );
+        return;
+    }
+    storage->remove( "storageDeferredRaid1FilesystemChoice" );
+    m_encryptWidget->setEncryptionCheckbox( false );
+    m_encryptWidget->hide();
+    m_config->setSwapChoice( Config::SwapChoice::NoSwap );
+    m_config->setInstallChoice( InstallChoice::Erase );
+    checkInstallChoiceRadioButton( InstallChoice::Erase );
+    m_messageLabel->setText(
+        tr( "RAID1 creation is planned for %1 and %2. The disks will remain unchanged until installation starts.", "@info" )
+            .arg( disks.at( 0 ), disks.at( 1 ) ) );
+    m_messageLabel->show();
+    updateNextEnabled();
+    m_storageTransition = false;
+}
+
 void
 ChoicePage::onActionChanged()
 {
+    if ( auto* storage = Calamares::JobQueue::instance()->globalStorage() )
+    {
+        QVariantMap raidPlan = storage->value( "storageDeferredRaid1Create" ).toMap();
+        if ( !raidPlan.isEmpty() )
+        {
+            raidPlan.insert( "filesystem", m_config->eraseFsType() );
+            storage->insert( "storageDeferredRaid1Create", raidPlan );
+            m_config->setSwapChoice( Config::SwapChoice::NoSwap );
+            updateNextEnabled();
+            return;
+        }
+    }
     if ( m_enableEncryptionWidget )
     {
         if ( m_config->installChoice() == InstallChoice::Erase && m_eraseFsTypesChoiceComboBox )
@@ -566,7 +842,19 @@ ChoicePage::applyActionChoice( InstallChoice choice )
     {
     case InstallChoice::Erase:
     {
+        syncBootLoaderWithSelectedDevice();
         auto gs = Calamares::JobQueue::instance()->globalStorage();
+        // RAID planning validates the boot target immediately when the action
+        // is selected. Synchronize the visible BIOS combo before building that
+        // plan; onLeave() is too late for the live preview.
+        if ( !m_isEfi && !m_bootloaderComboBox.isNull() )
+        {
+            const QVariant bootPath = m_bootloaderComboBox->currentData( BootLoaderModel::BootLoaderPathRole );
+            if ( bootPath.isValid() )
+            {
+                m_core->setBootLoaderInstallPath( bootPath.toString() );
+            }
+        }
         PartitionActions::Choices::AutoPartitionOptions options { gs->value( "defaultPartitionTableType" ).toString(),
                                                                   m_config->eraseFsType(),
                                                                   m_config->luksFileSystemType(),
@@ -853,7 +1141,13 @@ ChoicePage::onLeave()
     {
         if ( !m_isEfi )
         {
-            if ( m_bootloaderComboBox.isNull() )
+            if ( m_config->autoSelectBootloaderTarget()
+                 && selectedDevice()
+                 && !SoftwareRAID::isRaidPath( selectedDevice()->deviceNode() ) )
+            {
+                syncBootLoaderWithSelectedDevice();
+            }
+            else if ( m_bootloaderComboBox.isNull() )
             {
                 auto d_p = selectedDevice();
                 if ( d_p )
@@ -1193,7 +1487,9 @@ ChoicePage::updateActionChoicePreview( InstallChoice choice )
         layout->addWidget( sizeLabel );
         sizeLabel->setWordWrap( true );
 
-        if ( !m_isEfi )
+        if ( !m_isEfi
+             && ( !m_config->autoSelectBootloaderTarget()
+                  || SoftwareRAID::isRaidPath( currentDevice->deviceNode() ) ) )
         {
             layout->addWidget( createBootloaderPanel() );
         }
@@ -1231,7 +1527,7 @@ ChoicePage::updateActionChoicePreview( InstallChoice choice )
     case InstallChoice::Erase:
     case InstallChoice::Replace:
     {
-        if ( shouldShowEncryptWidget( choice ) )
+        if ( shouldShowEncryptWidget( choice ) && !SoftwareRAID::isRaidPath( currentDevice->deviceNode() ) )
         {
             m_encryptWidget->show();
             if ( m_config->preCheckEncryption() && !m_preCheckActivated )
@@ -1260,7 +1556,9 @@ ChoicePage::updateActionChoicePreview( InstallChoice choice )
         layout->addWidget( m_afterPartitionBarsView );
         layout->addWidget( m_afterPartitionLabelsView );
 
-        if ( !m_isEfi )
+        if ( !m_isEfi
+             && ( !m_config->autoSelectBootloaderTarget()
+                  || SoftwareRAID::isRaidPath( currentDevice->deviceNode() ) ) )
         {
             layout->addWidget( createBootloaderPanel() );
         }
@@ -1425,6 +1723,11 @@ ChoicePage::setupActions()
 {
     Logger::Once o;
 
+    // This label describes the selected device. Clear messages left by the
+    // previously selected device before calculating the new available actions.
+    m_messageLabel->clear();
+    m_messageLabel->hide();
+
     Device* currentDevice = selectedDevice();
     OsproberEntryList osproberEntriesForCurrentDevice = getOsproberEntriesForDevice( currentDevice );
 
@@ -1535,10 +1838,28 @@ ChoicePage::setupActions()
 #endif
 #endif
 
-    if ( SoftwareRAID::isRaidPath( currentDevice->deviceNode() ) )
+    const bool isRaid = SoftwareRAID::isRaidPath( currentDevice->deviceNode() );
+    bool supportedRaid1 = false;
+    const bool installerCreatedRaid
+        = Calamares::JobQueue::instance()->globalStorage()->value( "storageInstallerCreatedRaid" ).toString()
+        == currentDevice->deviceNode();
+    if ( isRaid )
     {
-        // Existing RAID1 uses manual mount/format selection, never erase,
-        // alongside or replace (which would create a nested partition table).
+        for ( const QVariant& entry : Calamares::JobQueue::instance()
+                                           ->globalStorage()
+                                           ->value( "storageRaidSnapshot" )
+                                           .toList() )
+        {
+            const QVariantMap array = entry.toMap();
+            if ( array.value( "devicePath" ).toString() == currentDevice->deviceNode()
+                 && array.value( "supportedNativeRaid1" ).toBool() )
+            {
+                supportedRaid1 = true;
+                break;
+            }
+        }
+        // RAID1 supports an explicit direct-filesystem automatic action, but
+        // never alongside or replace (both imply nested partitioning).
         atLeastOneCanBeReplaced = false;
         atLeastOneCanBeResized = false;
         isInactiveRAID = true;
@@ -1567,8 +1888,23 @@ ChoicePage::setupActions()
     // Show erase button if:
     // 1. No partitions are mounted AND not an inactive RAID, OR
     // 2. The device contains LVM PVs (LVM setup needs special handling)
-    bool showEraseButton = !SoftwareRAID::isRaidPath( currentDevice->deviceNode() )
-        && ( ( !atLeastOneIsMounted && !isInactiveRAID ) || containsLvmPv );
+    bool showEraseButton = ( isRaid && supportedRaid1 && installerCreatedRaid && !atLeastOneIsMounted )
+        || ( !isRaid && ( ( !atLeastOneIsMounted && !isInactiveRAID ) || containsLvmPv ) );
+
+    if ( isRaid )
+    {
+        m_messageLabel->setText(
+            supportedRaid1 && installerCreatedRaid
+                ? tr( "This RAID1 was created from the two selected disks. Automatic installation will format "
+                      "the array and use the independent boot partitions reserved on both disks." )
+                : supportedRaid1
+                ? tr( "This is an existing RAID1 array. Select one of its member disks to dismantle it for a "
+                      "single-disk installation, or use “Select two disks for RAID1” to rebuild a two-disk array." )
+                : tr( "This RAID array is not in a supported complete RAID1 state. Only manual inspection is allowed." ) );
+        m_messageLabel->show();
+        m_eraseButton->setText(
+            tr( "<strong>Install on RAID1</strong><br/>Preserve the array and replace its direct filesystem." ) );
+    }
     
     if ( showEraseButton )
     {
@@ -1830,6 +2166,11 @@ ChoicePage::createBootloaderPanel()
 
     QComboBox* comboForBootloader = new QComboBox( panelWidget );
     comboForBootloader->setModel( m_core->bootLoaderModel() );
+    const QVariant initialBootPath = comboForBootloader->currentData( BootLoaderModel::BootLoaderPathRole );
+    if ( initialBootPath.isValid() )
+    {
+        m_core->setBootLoaderInstallPath( initialBootPath.toString() );
+    }
 
     // When the chosen bootloader device changes, we update the choice in the PCM
     connect( comboForBootloader,
@@ -1883,6 +2224,39 @@ ChoicePage::createBootloaderPanel()
     mainLayout->addStretch();
 
     return panelWidget;
+}
+
+void
+ChoicePage::syncBootLoaderWithSelectedDevice()
+{
+    if ( m_isEfi || !m_config->autoSelectBootloaderTarget() )
+    {
+        return;
+    }
+
+    Device* device = selectedDevice();
+    if ( !device )
+    {
+        cWarning() << "Cannot synchronize bootloader target without a selected system disk.";
+        return;
+    }
+
+    // RAID installations have a separately validated, possibly multi-disk
+    // boot plan. Never replace that plan with the virtual md device path.
+    if ( SoftwareRAID::isRaidPath( device->deviceNode() ) )
+    {
+        return;
+    }
+
+    auto* queue = Calamares::JobQueue::instance();
+    auto* storage = queue ? queue->globalStorage() : nullptr;
+    if ( storage && !storage->value( "storageDeferredRaid1Create" ).toMap().isEmpty() )
+    {
+        return;
+    }
+
+    cDebug() << "Automatically selecting system disk for BIOS bootloader:" << device->deviceNode();
+    m_core->setBootLoaderInstallPath( device->deviceNode() );
 }
 
 bool

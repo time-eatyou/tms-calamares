@@ -26,8 +26,10 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import traceback
 import uuid as uuidlib
+from pathlib import Path
 
 import libcalamares
 
@@ -89,6 +91,10 @@ def _root_raid_array(partitions):
 def _target_parent_disk(member):
     output = check_target_env_output(["lsblk", "-ndo", "PKNAME", member]).strip()
     names = [line.strip() for line in output.splitlines() if line.strip()]
+    if not names:
+        device_type = check_target_env_output(["lsblk", "-ndo", "TYPE", member]).strip()
+        if device_type == "disk":
+            return member
     if len(names) != 1:
         raise RaidBootPlanError(f"Could not resolve exactly one physical disk for RAID member {member!r}.")
     return "/dev/" + names[0]
@@ -97,17 +103,33 @@ def _target_parent_disk(member):
 def _stable_disk_path(disk):
     canonical = os.path.realpath(disk)
     by_id = "/dev/disk/by-id"
-    if not os.path.isdir(by_id):
-        raise RaidBootPlanError(f"Stable device identifiers are unavailable for RAID boot target {disk}.")
-
     prefixes = ("wwn-", "ata-", "nvme-", "scsi-", "virtio-", "usb-")
-    for name in sorted(os.listdir(by_id)):
-        if not name.startswith(prefixes):
-            continue
-        candidate = os.path.join(by_id, name)
-        if os.path.realpath(candidate) == canonical:
-            return candidate
-    raise RaidBootPlanError(f"No stable by-id path was found for RAID boot target {disk}.")
+    if os.path.isdir(by_id):
+        for name in sorted(os.listdir(by_id)):
+            if not name.startswith(prefixes):
+                continue
+            candidate = os.path.join(by_id, name)
+            if os.path.realpath(candidate) == canonical:
+                return candidate
+
+    # Some hypervisors expose neither a WWID nor a serial number. Match the
+    # partition module's guarded fallback: a VM-wide UUID plus a unique virtual
+    # controller slot makes a by-path link stable within this machine. Never
+    # accept by-path alone on physical hardware or a VM without a valid UUID.
+    by_path = "/dev/disk/by-path"
+    if os.path.isdir(by_path):
+        for path_entry in sorted(os.listdir(by_path)):
+            candidate = os.path.join(by_path, path_entry)
+            if os.path.realpath(candidate) != canonical:
+                continue
+            identity = _virtual_disk_identity(
+                _read_sysfs_value("/sys/class/dmi/id/sys_vendor"),
+                _read_sysfs_value("/sys/class/dmi/id/product_name"),
+                _read_sysfs_value("/sys/class/dmi/id/product_uuid"),
+                path_entry)
+            if identity and _live_storage_identity(disk) == identity:
+                return candidate
+    raise RaidBootPlanError(f"No verified stable path was found for RAID boot target {disk}.")
 
 
 def _raid_member_disks(array):
@@ -430,8 +452,11 @@ def prepare_raid_boot_plan(fw_type, partitions):
     plan = {"array": array, "disks": disks, "efiDirectories": []}
     if fw_type == "bios":
         plan["biosTargets"] = [_stable_disk_path(disk) for disk in confirmed["biosTargets"]]
-        if set(plan["biosTargets"]) != set(disks):
-            raise RaidBootPlanError("The BIOS boot targets differ from the confirmed RAID1 member disks.")
+        confirmed_disks = {os.path.realpath(disk) for disk in confirmed["diskIdentities"]}
+        if (not plan["biosTargets"]
+                or any(os.path.realpath(target) not in confirmed_disks
+                       for target in plan["biosTargets"])):
+            raise RaidBootPlanError("A BIOS boot target differs from the confirmed RAID1 plan.")
     elif fw_type == "efi":
         plan["efiDirectories"] = _efi_boot_directories(disks, partitions)
         if set(plan["efiDirectories"]) != set(confirmed["efiDirectories"]):
@@ -1072,11 +1097,190 @@ def run_grub_install(fw_type, partitions, efi_directory, install_hybrid_grub, bo
                                    + boot_loader_install_path])
         else:
             libcalamares.utils.debug(f"grubInstall-boot_loader_install_path: {boot_loader_install_path}")
-            check_target_env_call([libcalamares.job.configuration["grubInstall"],
-                                   "--target=i386-pc",
-                                   "--recheck",
-                                   "--force",
-                                   boot_loader_install_path])
+            grub_install_options = ["--target=i386-pc", "--recheck", "--force"]
+            # A BIOS RAID1 root needs the mdraid modules in GRUB's core image.
+            # Without explicitly embedding them, stage1 can print "GRUB" and
+            # hang before loading grub.cfg (especially with mdadm metadata 1.x).
+            # Keep this scoped to the verified RAID plan so ordinary installs
+            # retain the distro's default module set.
+            if libcalamares.globalstorage.value("storageRaidBootPlan"):
+                grub_install_options.append("--modules=part_gpt mdraid09 mdraid1x")
+            grub_install_options.append(boot_loader_install_path)
+            check_target_env_call([libcalamares.job.configuration["grubInstall"]] + grub_install_options)
+
+
+class RecoveryInstallError(RuntimeError):
+    pass
+
+
+RECOVERY_LABEL = "BBTTMS Remote Maintenance"
+RECOVERY_EFI = r"\EFI\BBTTMS-Recovery\recovery.efi"
+RECOVERY_KERNEL = "boot/x86_64/vmlinuz-linux"
+RECOVERY_INITRAMFS = "boot/x86_64/initramfs-linux.img"
+RECOVERY_CHECKSUM = "x86_64/airootfs.sha512"
+
+
+def _copy_verified_recovery(source, destination):
+    manifest_files = (RECOVERY_KERNEL, RECOVERY_INITRAMFS, RECOVERY_CHECKSUM)
+    manifest = (source / "recovery.sha512").read_text(encoding="ascii").splitlines()
+    if len(manifest) != len(manifest_files) or any(
+            not re.fullmatch(r"[0-9a-f]{128}  " + re.escape(name), line)
+            for line, name in zip(manifest, manifest_files)):
+        raise RecoveryInstallError("Invalid Live recovery checksum manifest.")
+
+    for name in (*manifest_files, "x86_64/airootfs.sfs", "recovery.sha512"):
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, target)
+
+    try:
+        subprocess.run(["sha512sum", "--check", "--strict", "--status", "recovery.sha512"],
+                       cwd=destination, check=True)
+        image_dir = destination / "x86_64"
+        if not re.fullmatch(r"[0-9a-f]{128}  airootfs\.sfs\n",
+                            (image_dir / "airootfs.sha512").read_text(encoding="ascii")):
+            raise RecoveryInstallError("Invalid Live SquashFS checksum file.")
+        subprocess.run(["sha512sum", "--check", "--strict", "--status", "airootfs.sha512"],
+                       cwd=image_dir, check=True)
+    except subprocess.CalledProcessError as error:
+        raise RecoveryInstallError("Live recovery payload failed SHA-512 verification.") from error
+
+
+def _efi_order(efibootmgr):
+    output = subprocess.check_output([efibootmgr], text=True)
+    order = re.search(r"^BootOrder:\s*([0-9A-Fa-f]{4}(?:,[0-9A-Fa-f]{4})*)$", output, re.M)
+    if not order:
+        raise RecoveryInstallError("Could not read the normal UEFI boot order.")
+    entries = dict(re.findall(r"^Boot([0-9A-Fa-f]{4})\*?\s+([^\t\n]+)", output, re.M))
+    return order.group(1).upper(), {number.upper(): label.strip() for number, label in entries.items()}
+
+
+def _mount_matches_device(path, device):
+    major_minor = subprocess.check_output(
+        ["findmnt", "-nro", "MAJ:MIN", "--mountpoint", str(path)], text=True).strip()
+    dev = os.stat(device).st_rdev
+    return major_minor == f"{os.major(dev)}:{os.minor(dev)}"
+
+
+def _install_live_recovery(partitions, recovery, efi_directory, grub_cfg):
+    source = libcalamares.job.configuration.get("recoveryImageDirectory")
+    if not source or not os.path.isabs(source):
+        raise RecoveryInstallError("Missing absolute path to the ISO Live recovery image.")
+    source = Path(source)
+    root = Path(libcalamares.globalstorage.value("rootMountPoint"))
+    esp = next(p for p in partitions if p["mountPoint"] == efi_directory)
+    disk = _target_parent_disk(esp["device"])
+    if recovery.get("fs") != "ext4" or not recovery.get("claimed") or (
+            _target_parent_disk(recovery["device"]) != disk):
+        raise RecoveryInstallError("The recovery filesystem and EFI partition are not on the planned disk.")
+
+    recovery_uuid = recovery.get("uuid", "")
+    actual_uuid = subprocess.check_output(
+        ["blkid", "-p", "-s", "UUID", "-o", "value", recovery["device"]], text=True).strip()
+    if (not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", recovery_uuid)
+            or actual_uuid != recovery_uuid):
+        raise RecoveryInstallError("The recovery filesystem UUID does not match the partition plan.")
+    esp_path = root / efi_directory.lstrip("/")
+    if not _mount_matches_device(esp_path, esp["device"]):
+        raise RecoveryInstallError("The target EFI mount does not match the partition plan.")
+    esp_number = subprocess.check_output(
+        ["lsblk", "-nro", "PARTN", esp["device"]], text=True).strip()
+    if not esp_number.isdecimal():
+        raise RecoveryInstallError("Could not determine the target EFI partition number.")
+
+    search = f"search --no-floppy --fs-uuid --set=recovery {recovery_uuid}"
+    load_config = f"""insmod part_gpt
+insmod ext2
+insmod search_fs_uuid
+if {search}; then
+    configfile ($recovery)/boot/grub/grub.cfg
+else
+    echo 'BBTTMS recovery partition is unavailable.'
+fi
+"""
+    maintenance_cfg = f"""set timeout=0
+set default=0
+menuentry '{RECOVERY_LABEL}' {{
+    {search}
+    linux ($recovery)/BBTTMS/{RECOVERY_KERNEL} archisobasedir=BBTTMS archisosearchuuid={recovery_uuid} copytoram=n cow_spacesize=4G checksum=y
+    initrd ($recovery)/BBTTMS/{RECOVERY_INITRAMFS}
+}}
+"""
+    efi_parent = Path(vfat_correct_case(esp_path, "EFI"))
+    efi_dir = efi_parent / "BBTTMS-Recovery"
+    grub_script = root / "etc/grub.d/42_bbttms_recovery"
+    output = root / grub_cfg.lstrip("/")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    efibootmgr = libcalamares.job.configuration.get("efiBootMgr", "efibootmgr")
+    entry = None
+    published_efi = False
+    published_script = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="bbttms-recovery-") as temp:
+            stage = Path(temp)
+            # Keep the mount outside TemporaryDirectory so cleanup cannot
+            # recurse into the recovery filesystem if unmounting fails.
+            mount = Path(tempfile.mkdtemp(prefix="bbttms-recovery-mount-"))
+            mounted = False
+            try:
+                subprocess.run(["mount", "-t", "ext4", "-o", "nosuid,nodev,noexec",
+                                "--", recovery["device"], str(mount)], check=True)
+                mounted = True
+                if not _mount_matches_device(mount, recovery["device"]):
+                    raise RecoveryInstallError("The recovery mount does not match the partition plan.")
+                _copy_verified_recovery(source, mount / "BBTTMS")
+                config = mount / "boot/grub/grub.cfg"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(maintenance_cfg, encoding="ascii")
+                subprocess.run(["grub-script-check", str(config)], check=True)
+            finally:
+                if mounted:
+                    subprocess.run(["umount", "--", str(mount)], check=True)
+                mount.rmdir()
+
+            embedded = stage / "embedded.cfg"
+            embedded.write_text(load_config, encoding="ascii")
+            subprocess.run(["grub-script-check", str(embedded)], check=True)
+            efi_file = stage / "recovery.efi"
+            subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi",
+                            "--modules=part_gpt ext2 search_fs_uuid configfile linux normal",
+                            "-o", str(efi_file),
+                            f"boot/grub/grub.cfg={embedded}"], check=True)
+            efi_dir.mkdir()
+            published_efi = True
+            shutil.copyfile(efi_file, efi_dir / "recovery.efi")
+
+        with grub_script.open("x", encoding="ascii") as script:
+            published_script = True
+            script.write(f"#!/bin/sh\ncat <<'GRUB_EOF'\nmenuentry '{RECOVERY_LABEL}' {{\n"
+                         f"{load_config}}}\nGRUB_EOF\n")
+        grub_script.chmod(0o755)
+        with tempfile.TemporaryDirectory(prefix=".recovery-", dir=output.parent) as temp:
+            staged_cfg = Path(temp) / output.name
+            run_grub_mkconfig(partitions, "/" + str(staged_cfg.relative_to(root)))
+            if f"menuentry '{RECOVERY_LABEL}'" not in staged_cfg.read_text(encoding="utf-8"):
+                raise RecoveryInstallError("GRUB did not include the verified Live recovery entry.")
+
+            order, before = _efi_order(efibootmgr)
+            result = subprocess.run(
+                [efibootmgr, "--create-only", "--disk", disk, "--part", esp_number,
+                 "--label", RECOVERY_LABEL, "--loader", RECOVERY_EFI], capture_output=True, text=True)
+            _, after = _efi_order(efibootmgr)
+            created = [number for number in after.keys() - before.keys() if after[number] == RECOVERY_LABEL]
+            if len(created) == 1:
+                entry = created[0]
+            if result.returncode or entry is None:
+                raise RecoveryInstallError("Could not create the UEFI maintenance entry. " + result.stderr.strip())
+            subprocess.run([efibootmgr, "--bootorder", f"{order},{entry}"], check=True)
+            staged_cfg.replace(output)
+    except Exception:
+        if entry is not None:
+            subprocess.run([efibootmgr, "--bootnum", entry, "--delete-bootnum"], check=False)
+        if published_script:
+            grub_script.unlink()
+        if published_efi:
+            shutil.rmtree(efi_dir)
+        raise
 
 
 def install_grub(efi_directory, fw_type, install_hybrid_grub, _raid_single=False):
@@ -1158,7 +1362,14 @@ def install_grub(efi_directory, fw_type, install_hybrid_grub, _raid_single=False
         else:
             run_grub_install("bios", partitions, efi_directory, install_hybrid_grub)
 
-    run_grub_mkconfig(partitions, libcalamares.job.configuration["grubCfg"])
+    grub_cfg = libcalamares.job.configuration["grubCfg"]
+    recovery = [p for p in partitions if p.get("recovery")]
+    if recovery:
+        if len(recovery) != 1 or fw_type != "efi" or install_hybrid_grub or raid_plan or efi_target != "x86_64-efi":
+            raise RecoveryInstallError("Invalid partition or firmware plan for independent Live recovery.")
+        _install_live_recovery(partitions, recovery[0], efi_directory, grub_cfg)
+    else:
+        run_grub_mkconfig(partitions, grub_cfg)
 
 
 def install_secureboot(efi_directory):
@@ -1392,6 +1603,8 @@ def _run():
 
     try:
         prepare_bootloader(fw_type, install_hybrid_grub)
+    except RecoveryInstallError as e:
+        return (_("Live recovery installation error"), str(e))
     except RaidBootPlanError as e:
         return (_("RAID boot configuration error"), str(e))
     except subprocess.CalledProcessError as e:

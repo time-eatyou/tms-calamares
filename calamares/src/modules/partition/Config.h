@@ -180,6 +180,12 @@ public:
 
     bool isLVMEnabled() const { return m_isLVMEnabled; }
 
+    /// @brief Whether to scan existing operating systems with os-prober.
+    bool enableOsProber() const { return m_enableOsProber; }
+
+    /// @brief Whether BIOS bootloader installation follows the selected system disk.
+    bool autoSelectBootloaderTarget() const { return m_autoSelectBootloaderTarget; }
+
     /** @brief A list of names that can follow /dev/mapper/ that must not be closed
      *
      * These names (if any) are skipped by the ClearMountsJob.
@@ -223,6 +229,8 @@ private:
     bool m_preCheckEncryption = false;
     bool m_showNotEncryptedBootMessage = true;
     bool m_isLVMEnabled = true;
+    bool m_enableOsProber = true;
+    bool m_autoSelectBootloaderTarget = false;
     QStringList m_essentialMounts;
 };
 

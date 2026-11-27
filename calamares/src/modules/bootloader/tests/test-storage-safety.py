@@ -52,10 +52,22 @@ class BootloaderSafetyTests(unittest.TestCase):
         self.assertEqual([call[-1] for call in self.calls],
                          ['/dev/disk/by-id/ata-A', '/dev/disk/by-id/ata-B'])
 
+    def test_bios_raid_embeds_mdraid_modules_in_each_core_image(self):
+        self.storage['storageRaidBootPlan'] = {'biosTargets': ['/dev/sda', '/dev/sdb']}
+        for disk in ('/dev/sda', '/dev/sdb'):
+            self.n['run_grub_install']('bios', [], None, False, disk)
+        self.assertEqual([call[-2] for call in self.calls],
+                         ['--modules=part_gpt mdraid09 mdraid1x',
+                          '--modules=part_gpt mdraid09 mdraid1x'])
+
     def test_bios_explicit_disk_does_not_require_global_bootloader(self):
         self.storage['bootLoader'] = None
         self.n['run_grub_install']('bios', [], None, False, '/dev/disk/by-id/ata-B')
         self.assertEqual(self.calls[0][-1], '/dev/disk/by-id/ata-B')
+
+    def test_whole_disk_raid_member_is_its_own_parent_disk(self):
+        self.n['check_target_env_output'] = lambda command: "\n" if "PKNAME" in command else "disk\n"
+        self.assertEqual(self.n['_target_parent_disk']('/dev/sdb'), '/dev/sdb')
 
     def test_ordinary_bios_retains_global_target(self):
         self.n['run_grub_install']('bios', [], None, False)
@@ -82,6 +94,21 @@ class BootloaderSafetyTests(unittest.TestCase):
             self.n['_virtual_disk_identity']('VMware, Inc.', 'VMware Virtual Platform', machine_uuid, slot),
             'vm-slot:{}:{}'.format(machine_uuid, slot))
         self.assertEqual(self.n['_virtual_disk_identity']('Physical Vendor', 'Workstation', machine_uuid, slot), '')
+
+    def test_vmware_slot_path_is_stable_without_by_id(self):
+        machine_uuid = '564d6f1a-2c3b-4d5e-8f90-112233445566'
+        slot = 'pci-0000:00:10.0-scsi-0:0:1:0'
+        candidate = '/dev/disk/by-path/' + slot
+        identity = 'vm-slot:{}:{}'.format(machine_uuid, slot)
+        values = {'/sys/class/dmi/id/sys_vendor': 'VMware, Inc.',
+                  '/sys/class/dmi/id/product_name': 'VMware Virtual Platform',
+                  '/sys/class/dmi/id/product_uuid': machine_uuid}
+        self.n['_read_sysfs_value'] = lambda path: values.get(path, '')
+        self.n['_live_storage_identity'] = lambda node: identity
+        with patch('os.path.isdir', side_effect=lambda path: path in ('/dev/disk/by-id', '/dev/disk/by-path')), \
+             patch('os.listdir', side_effect=lambda path: [] if path.endswith('by-id') else [slot]), \
+             patch('os.path.realpath', side_effect=lambda path: '/dev/sdb' if path in ('/dev/sdb', candidate) else path):
+            self.assertEqual(self.n['_stable_disk_path']('/dev/sdb'), candidate)
 
     def test_unreadable_vmware_wwid_is_treated_as_unavailable(self):
         with patch('builtins.open', side_effect=OSError(6, 'No such device or address')):
@@ -167,6 +194,7 @@ class BootloaderSafetyTests(unittest.TestCase):
     def test_confirmed_bios_plan_uses_all_physical_disks(self):
         confirmed = dict(devicePath='/dev/md0', uuid='array',
                          memberIdentities={'/dev/sda2': 'A', '/dev/sdb2': 'B'},
+                         diskIdentities={'/dev/sda': 'DA', '/dev/sdb': 'DB'},
                          biosTargets=['/dev/sda', '/dev/sdb'])
         self.storage['storageRaidInstallPlan'] = confirmed
         self.n['_validate_confirmed_raid'] = lambda plan: None
@@ -176,6 +204,20 @@ class BootloaderSafetyTests(unittest.TestCase):
         self.n['_regenerate_target_initramfs'] = lambda: None
         plan = self.n['prepare_raid_boot_plan']('bios', [{'mountPoint': '/', 'device': '/dev/md0'}])
         self.assertEqual(plan['biosTargets'], ['/dev/sda', '/dev/sdb'])
+
+    def test_confirmed_bios_plan_accepts_explicit_external_boot_disk(self):
+        confirmed = dict(devicePath='/dev/md0', uuid='array',
+                         memberIdentities={'/dev/sdb': 'B', '/dev/sdc': 'C'},
+                         diskIdentities={'/dev/sdb': 'B', '/dev/sdc': 'C', '/dev/sda': 'A'},
+                         biosTargets=['/dev/sda'])
+        self.storage['storageRaidInstallPlan'] = confirmed
+        self.n['_validate_confirmed_raid'] = lambda plan: None
+        self.n['_raid_member_disks'] = lambda array: ['/dev/sdb', '/dev/sdc']
+        self.n['_stable_disk_path'] = lambda disk: disk
+        self.n['_configure_target_mdadm'] = lambda array: None
+        self.n['_regenerate_target_initramfs'] = lambda: None
+        plan = self.n['prepare_raid_boot_plan']('bios', [{'mountPoint': '/', 'device': '/dev/md0'}])
+        self.assertEqual(plan['biosTargets'], ['/dev/sda'])
 
     def test_sync_refuses_unmounted_or_replaced_esp(self):
         config = {'entries': [{'directory': self.temp.name, 'uuid': 'expected', 'label': 'test'}],

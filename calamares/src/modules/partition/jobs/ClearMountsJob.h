@@ -12,6 +12,8 @@
 
 #include "Job.h"
 
+#include <QVariantMap>
+
 class Device;
 
 /**
@@ -38,7 +40,12 @@ public:
      * the device node (name).
      */
     explicit ClearMountsJob( Device* device );
+    explicit ClearMountsJob( const QString& deviceNode );
     void setAffectedPaths( const QStringList& paths ) { m_affectedPaths = paths; m_wholeDevice = false; }
+
+    /// Allow releasing holders above one pre-validated IMSM volume. The RAID
+    /// devices themselves are stopped by the following deferred RAID job.
+    void setImsmReleasePlan( const QVariantMap& plan ) { m_imsmReleasePlan = plan; }
 
     QString prettyName() const override;
     QString prettyStatusMessage() const override;
@@ -51,6 +58,7 @@ private:
     const QString m_deviceNode;
     QStringList m_mapperExceptions;
     QStringList m_affectedPaths;
+    QVariantMap m_imsmReleasePlan;
     bool m_wholeDevice = true;
 };
 

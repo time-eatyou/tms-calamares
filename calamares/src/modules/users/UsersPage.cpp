@@ -110,7 +110,11 @@ UsersPage::UsersPage( Config* config, QWidget* parent )
          || ( m_config->hostnameAction() == HostNameAction::SystemdHostname ) )
     {
         ui->textBoxHostname->setText( config->hostname() );
-        connect( ui->textBoxHostname, &QLineEdit::textEdited, config, &Config::setHostName );
+        ui->textBoxHostname->setReadOnly( !config->hostnameEditable() );
+        if ( config->hostnameEditable() )
+        {
+            connect( ui->textBoxHostname, &QLineEdit::textEdited, config, &Config::setHostName );
+        }
         connect( config,
                  &Config::hostnameChanged,
                  [ this ]( const QString& name )

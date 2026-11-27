@@ -22,6 +22,8 @@ private Q_SLOTS:
     void rejectsMetadataConflict();
     void rejectsUnsupportedAssemblyLevel();
     void doesNotTreatMdstatPreambleAsArray();
+    void recognizesSingleDiskImsmRelease();
+    void rejectsUnsafeImsmReleaseLayouts();
 };
 
 void
@@ -168,6 +170,51 @@ void RaidProbeTests::rejectsUnknownAssemblyCount()
     const auto arrays = PartitionRaid::parseMdadmScan( QStringLiteral(
         "ARRAY /dev/md0 level=raid1 metadata=1.2 UUID=1234 devices=/dev/sda2,/dev/sdb2\n" ) );
     QVERIFY( !arrays.first().readOnlyAssemblyCandidate );
+}
+
+void RaidProbeTests::recognizesSingleDiskImsmRelease()
+{
+    const QString mdstat = QStringLiteral(
+        "md126 : active raid1 sdb[0]\n"
+        "      976759808 blocks super external:/md127/0 [2/1] [_U]\n"
+        "md127 : inactive sdb[0](S)\n"
+        "      2776 blocks super external:imsm\n" );
+    const auto snapshot = PartitionRaid::toVariantList( PartitionRaid::parseMdstat( mdstat ) );
+    QString reason;
+    const QVariantMap plan = PartitionRaid::singleDiskImsmReleasePlan( snapshot, QStringLiteral( "/dev/sdb" ), &reason );
+
+    QVERIFY2( !plan.isEmpty(), qPrintable( reason ) );
+    QVERIFY( plan.value( QStringLiteral( "imsmSingleDiskRelease" ) ).toBool() );
+    QCOMPARE( plan.value( QStringLiteral( "releaseNode" ) ).toString(), QStringLiteral( "/dev/md126" ) );
+    QCOMPARE( plan.value( QStringLiteral( "stopNodes" ) ).toStringList(),
+              QStringList( { QStringLiteral( "/dev/md126" ), QStringLiteral( "/dev/md127" ) } ) );
+}
+
+void RaidProbeTests::rejectsUnsafeImsmReleaseLayouts()
+{
+    const QString complete = QStringLiteral(
+        "md126 : active raid1 sdb[0] sdc[1]\n"
+        "      976759808 blocks super external:/md127/0 [2/2] [UU]\n"
+        "md127 : inactive sdb[0](S) sdc[1](S)\n"
+        "      2776 blocks super external:imsm\n" );
+    QString reason;
+    QVERIFY( PartitionRaid::singleDiskImsmReleasePlan(
+                 PartitionRaid::toVariantList( PartitionRaid::parseMdstat( complete ) ),
+                 QStringLiteral( "/dev/sdb" ),
+                 &reason )
+                 .isEmpty() );
+    QVERIFY( !reason.isEmpty() );
+
+    const QString unrelated = QStringLiteral(
+        "md126 : active raid1 sdb[0]\n"
+        "      976759808 blocks super external:/md125/0 [2/1] [_U]\n"
+        "md127 : inactive sdb[0](S)\n"
+        "      2776 blocks super external:imsm\n" );
+    QVERIFY( PartitionRaid::singleDiskImsmReleasePlan(
+                 PartitionRaid::toVariantList( PartitionRaid::parseMdstat( unrelated ) ),
+                 QStringLiteral( "/dev/sdb" ),
+                 &reason )
+                 .isEmpty() );
 }
 
 QTEST_GUILESS_MAIN( RaidProbeTests )

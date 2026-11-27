@@ -81,8 +81,12 @@ CreatePartitionTableJob::exec()
             Calamares::JobQueue::instance()->globalStorage()->value( "storageRaidSnapshot" ).toList(),
             m_device->deviceNode() )
         : false;
+    const auto* storage = Calamares::JobQueue::instance() ? Calamares::JobQueue::instance()->globalStorage() : nullptr;
+    const bool executedRaidRelease
+        = storage && storage->value( "storageDeferredRaidDismantledDisk" ).toString() == m_device->deviceNode();
     if ( m_device->type() == Device::Type::SoftwareRAID_Device || m_device->type() == Device::Type::FakeRAID_Device
-         || SoftwareRAID::isRaidMember( m_device->deviceNode() ) || SoftwareRAID::isRaidPath( m_device->deviceNode() ) || knownRaidMember )
+         || ( SoftwareRAID::isRaidMember( m_device->deviceNode() ) && !executedRaidRelease )
+         || SoftwareRAID::isRaidPath( m_device->deviceNode() ) || ( knownRaidMember && !executedRaidRelease ) )
     {
         return Calamares::JobResult::error( tr( "The installer will not create a partition table on a software RAID device." ),
                                             m_device->deviceNode() );

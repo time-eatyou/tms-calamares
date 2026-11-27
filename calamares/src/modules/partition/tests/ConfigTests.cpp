@@ -34,6 +34,7 @@ public:
 private Q_SLOTS:
     void initTestCase();
     void testEmptyConfig();
+    void testAutomaticBootloaderTargetConfig();
     void testLegacySize();
     void testAll();
     void testWeirdConfig();
@@ -84,6 +85,19 @@ ConfigTests::testEmptyConfig()
     QVERIFY( firmware == "efi" || firmware == "bios" );
 
     QCOMPARE( gs->value( "efiSystemPartition" ).toString(), "/boot/efi" );  // Default
+}
+
+void
+ConfigTests::testAutomaticBootloaderTargetConfig()
+{
+    Config c( nullptr );
+    c.setConfigurationMap( {} );
+    QVERIFY( !c.autoSelectBootloaderTarget() );
+
+    QVariantMap configuration;
+    configuration.insert( "autoSelectBootloaderTarget", true );
+    c.setConfigurationMap( configuration );
+    QVERIFY( c.autoSelectBootloaderTarget() );
 }
 
 void

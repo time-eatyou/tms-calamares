@@ -11,7 +11,10 @@ echo "正在检查网络连接..."
 
 NETWORK_STATUS="offline" # 初始状态为离线
 
-if has_internet; then
+if [[ -f /run/archiso/bootmnt/BBTTMS/recovery.sha512 ]]; then
+    NETWORK_STATUS="bundled"
+    echo "使用 Live 介质内配套的 Calamares 和发行版配置。"
+elif has_internet; then
     NETWORK_STATUS="online"
     echo "网络已连接。"
 else
@@ -59,7 +62,7 @@ if [ "$NETWORK_STATUS" == "online" ]; then
     else
         echo "未找到 pacman 包管理器，无法更新 Calamares。"
     fi
-else
+elif [[ "$NETWORK_STATUS" == "offline" ]]; then
     echo "网络离线，跳过 Calamares 更新。"
 fi
 

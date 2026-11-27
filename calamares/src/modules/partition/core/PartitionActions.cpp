@@ -12,10 +12,12 @@
 #include "PartitionActions.h"
 
 #include "core/KPMHelpers.h"
+#include "core/DeviceModel.h"
 #include "core/PartUtils.h"
 #include "core/PartitionCoreModule.h"
 #include "core/PartitionInfo.h"
 #include "core/PartitionTablePolicy.h"
+#include "core/StorageExecutionGuard.h"
 
 #include "GlobalStorage.h"
 #include "JobQueue.h"
@@ -26,8 +28,15 @@
 
 #include <kpmcore/core/device.h>
 #include <kpmcore/core/partition.h>
+#include <kpmcore/core/partitionrole.h>
+#include <kpmcore/core/partitiontable.h>
+#include <kpmcore/core/softwareraid.h>
+#include <kpmcore/fs/filesystemfactory.h>
 
+#include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QSysInfo>
 
 #include <limits>
 
@@ -86,6 +95,196 @@ swapSuggestion( const quint64 availableSpaceB, Config::SwapChoice swap )
 namespace PartitionActions
 {
 
+static QVariantMap
+supportedRaid1( Calamares::GlobalStorage* storage, const QString& node )
+{
+    if ( !storage )
+    {
+        return {};
+    }
+    for ( const QVariant& entry : storage->value( "storageRaidSnapshot" ).toList() )
+    {
+        const QVariantMap array = entry.toMap();
+        if ( array.value( "devicePath" ).toString() == node
+             && array.value( "supportedNativeRaid1" ).toBool() )
+        {
+            return array;
+        }
+    }
+    return {};
+}
+
+static bool
+doRaidAutopartition( PartitionCoreModule* core,
+                     Device* dev,
+                     const Choices::AutoPartitionOptions& options,
+                     Calamares::GlobalStorage* storage,
+                     QString* error )
+{
+    const QString deviceNode = dev->deviceNode();
+    auto fail = [ error, deviceNode ]( const QString& message )
+    {
+        if ( error )
+        {
+            *error = message;
+        }
+        cWarning() << "Refusing automatic RAID1 installation on" << deviceNode << ":" << message;
+        return false;
+    };
+
+    const QVariantMap array = supportedRaid1( storage, dev->deviceNode() );
+    if ( array.isEmpty() )
+    {
+        return fail( QStringLiteral( "The selected array is not a complete, active and supported RAID1." ) );
+    }
+    if ( options.requiredSpaceB > quint64( dev->capacity() ) )
+    {
+        return fail( QStringLiteral( "The RAID1 array is smaller than the required installation size." ) );
+    }
+    if ( !options.luksPassphrase.isEmpty() )
+    {
+        return fail( QStringLiteral( "Automatic encryption of a direct RAID1 root is not supported." ) );
+    }
+    if ( options.swap == Config::SwapChoice::SmallSwap || options.swap == Config::SwapChoice::FullSwap )
+    {
+        return fail( QStringLiteral(
+            "A direct RAID1 root cannot contain a separate swap partition; select no swap or a swap file." ) );
+    }
+    if ( !PartitionStorage::scannedTable( dev->deviceNode() ).isEmpty() )
+    {
+        return fail( QStringLiteral( "RAID1 automatic installation requires the filesystem directly on the array." ) );
+    }
+
+    FileSystem::Type fsType = FileSystem::Unknown;
+    PartUtils::canonicalFilesystemName( options.defaultFsType, &fsType );
+    if ( fsType == FileSystem::Unknown )
+    {
+        fsType = FileSystem::Ext4;
+    }
+
+    Partition* root = nullptr;
+    if ( dev->partitionTable() )
+    {
+        for ( Partition* candidate : dev->partitionTable()->children() )
+        {
+            if ( candidate && candidate->partitionPath() == dev->deviceNode() && candidate->firstSector() == 0
+                 && candidate->length() == dev->totalLogical() )
+            {
+                root = candidate;
+                break;
+            }
+        }
+    }
+
+    // KPMcore exposes a single-filesystem device as a loop/none table only
+    // after it recognises an existing filesystem. A blank md array therefore
+    // has no PartitionTable and no Partition object at all. Build the in-memory
+    // representation which KPMcore would have returned after formatting; no
+    // partition-table job is queued and the only write remains mkfs on the md
+    // device itself.
+    if ( !root )
+    {
+        if ( dev->partitionTable() && !dev->partitionTable()->children().isEmpty() )
+        {
+            return fail( QStringLiteral( "The storage backend did not expose a safe whole-array filesystem target." ) );
+        }
+        delete dev->partitionTable();
+        auto* directTable = new PartitionTable( PartitionTable::none, 0, dev->totalLogical() - 1 );
+        auto* directFs = FileSystemFactory::create( fsType, 0, dev->totalLogical() - 1, dev->logicalSize() );
+        root = new Partition( directTable,
+                              *dev,
+                              PartitionRole( PartitionRole::Primary ),
+                              directFs,
+                              0,
+                              dev->totalLogical() - 1,
+                              dev->deviceNode(),
+                              KPM_PARTITION_FLAG( None ),
+                              QString(),
+                              false,
+                              KPM_PARTITION_FLAG( None ),
+                              KPM_PARTITION_STATE( None ) );
+        directTable->append( root );
+        dev->setPartitionTable( directTable );
+    }
+
+    core->clearJobs( dev, root );
+    PartitionInfo::reset( root );
+    root->setFileSystem( FileSystemFactory::create(
+        fsType, root->firstSector(), root->lastSector(), dev->logicalSize() ) );
+    PartitionInfo::setMountPoint( root, QStringLiteral( "/" ) );
+    PartitionInfo::setFormat( root, true );
+    core->formatPartition( dev, root );
+
+    // A newly-created UEFI RAID1 has one independent ESP on each member
+    // disk. Give each one a distinct mount directory and include both format
+    // operations in the confirmed storage plan so the bootloader can be
+    // installed redundantly.
+    if ( PartUtils::isEfiSystem() )
+    {
+        QStringList memberDisks;
+        for ( const QString& member : array.value( "members" ).toStringList() )
+        {
+            const QString sys = QStringLiteral( "/sys/class/block/" ) + QFileInfo( member ).fileName();
+            const QString disk = QFile::exists( sys + QStringLiteral( "/partition" ) )
+                ? QStringLiteral( "/dev/" ) + QFileInfo( QFileInfo( sys ).canonicalFilePath() ).dir().dirName()
+                : member;
+            if ( !disk.isEmpty() && !memberDisks.contains( disk ) )
+            {
+                memberDisks.append( disk );
+            }
+        }
+        int espIndex = 0;
+        for ( const QString& disk : std::as_const( memberDisks ) )
+        {
+            Partition* selectedEsp = nullptr;
+            for ( Partition* esp : core->efiSystemPartitions() )
+            {
+                if ( esp && esp->devicePath() == disk && ( esp->activeFlags() & KPM_PARTITION_FLAG_ESP )
+                     && esp->fileSystem().type() == FileSystem::Fat32 )
+                {
+                    if ( selectedEsp )
+                    {
+                        return fail( QStringLiteral( "A RAID1 member disk has more than one EFI System Partition." ) );
+                    }
+                    selectedEsp = esp;
+                }
+            }
+            if ( !selectedEsp )
+            {
+                return fail( QStringLiteral( "Every RAID1 member disk requires an EFI System Partition." ) );
+            }
+            const QString mountPoint = espIndex == 0 ? options.efiPartitionMountPoint
+                                                     : options.efiPartitionMountPoint + QString::number( espIndex + 1 );
+            PartitionInfo::setMountPoint( selectedEsp, mountPoint );
+            PartitionInfo::setFormat( selectedEsp, true );
+            const QModelIndex espDeviceIndex = core->deviceModel()->indexForDeviceNode( disk );
+            if ( Device* espDevice = espDeviceIndex.isValid()
+                     ? core->deviceModel()->deviceForIndex( espDeviceIndex )
+                     : nullptr )
+            {
+                core->clearJobs( espDevice, selectedEsp );
+                core->formatPartition( espDevice, selectedEsp );
+            }
+            else
+            {
+                return fail( QStringLiteral( "An EFI System Partition is not attached to its member disk." ) );
+            }
+            ++espIndex;
+        }
+        if ( espIndex != 2 )
+        {
+            return fail( QStringLiteral( "RAID1 UEFI installation requires exactly two independent EFI System Partitions." ) );
+        }
+    }
+
+    // The boot-loader combo is rebuilt after this preview is applied, so its
+    // selected path is not reliably available here. The complete RAID + boot
+    // plan is validated by PartitionCoreModule::jobs() before any storage job
+    // is returned or executed.
+    core->dumpQueue();
+    return true;
+}
+
 bool
 doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionOptions o, QString* error )
 {
@@ -101,6 +300,21 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
 
     auto* queue = Calamares::JobQueue::instance();
     Calamares::GlobalStorage* gs = queue ? queue->globalStorage() : nullptr;
+    const bool plannedRaidRelease
+        = gs && gs->value( "storageDeferredRaidDismantleDisk" ).toString() == dev->deviceNode();
+
+    if ( SoftwareRAID::isRaidMember( dev->deviceNode() ) && !plannedRaidRelease )
+    {
+        const QString message = QStringLiteral(
+            "Automatic installation cannot target an individual RAID member." );
+        if ( error )
+        {
+            *error = message;
+        }
+        cWarning() << "Refusing automatic partitioning on software RAID device" << dev->deviceNode();
+        return false;
+    }
+
     if ( !gs )
     {
         const QString message = QStringLiteral( "Automatic partitioning requires initialized global storage." );
@@ -109,6 +323,13 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
             *error = message;
         }
         return false;
+    }
+
+    if ( dev->type() == Device::Type::SoftwareRAID_Device
+         || dev->type() == Device::Type::FakeRAID_Device
+         || SoftwareRAID::isRaidPath( dev->deviceNode() ) )
+    {
+        return doRaidAutopartition( core, dev, o, gs, error );
     }
 
     const bool isEfi = PartUtils::isEfiSystem();
@@ -166,6 +387,38 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
         return false;
     }
     firstFreeSector = qMax( firstFreeSector, firstUsableSector );
+
+    const quint64 sectorSize = quint64( dev->logicalSize() );
+    const auto recoveryMiB = gs->value( "recoveryPartitionMiB" ).toUInt();
+    QFile efiPlatformSize( QStringLiteral( "/sys/firmware/efi/fw_platform_size" ) );
+    const bool reserveRecovery = recoveryMiB > 0 && recoveryMiB <= 65536
+        && isEfi && !createHybridBootloaderLayout && partType == PartitionTable::TableType::gpt
+        && QSysInfo::currentCpuArchitecture() == QStringLiteral( "x86_64" )
+        && core->deviceModel()->rowCount() == 1 && dev->type() == Device::Type::Disk_Device
+        && !plannedRaidRelease
+        && efiPlatformSize.open( QIODevice::ReadOnly ) && efiPlatformSize.readAll().trimmed() == "64";
+    qint64 lastSystemSector = lastUsableSector;
+    qint64 recoveryEnd = 0;
+    if ( reserveRecovery )
+    {
+        const qint64 alignment = Calamares::bytesToSectors( 1_MiB, sectorSize );
+        const qint64 recoverySectors = qint64( recoveryMiB ) * alignment;
+        recoveryEnd = alignment > 0 ? ( lastUsableSector + 1 ) / alignment * alignment : 0;
+        lastSystemSector = recoveryEnd - recoverySectors - 1;
+        const qint64 espSectors = Calamares::bytesToSectors( PartUtils::efiFilesystemRecommendedSize(), sectorSize );
+        const qint64 rootSectors = lastSystemSector - firstFreeSector + 1 - espSectors;
+        if ( rootSectors <= 0 || quint64( rootSectors ) <= o.requiredSpaceB / sectorSize
+                 || quint64( rootSectors ) - o.requiredSpaceB / sectorSize <= 600_MiB / sectorSize )
+        {
+            if ( error )
+            {
+                *error = QCoreApplication::translate( "PartitionActions",
+                    "The disk is too small for the system, EFI and %1 MiB Live recovery partitions." )
+                             .arg( recoveryMiB );
+            }
+            return false;
+        }
+    }
 
     // Looking up the defaultFsType (which should name a filesystem type)
     // will log an error and set the type to Unknown if there's something wrong.
@@ -274,10 +527,9 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
     bool shouldCreateSwap = false;
     quint64 suggestedSwapSizeB = 0;
 
-    const quint64 sectorSize = quint64( dev->logicalSize() );
     if ( mayCreateSwap )
     {
-        const qint64 availableSectors = lastUsableSector - firstFreeSector + 1;
+        const qint64 availableSectors = lastSystemSector - firstFreeSector + 1;
         if ( availableSectors <= 0 || quint64( availableSectors ) > std::numeric_limits< quint64 >::max() / sectorSize )
         {
             const QString message = QStringLiteral( "The verified usable-sector range cannot be represented safely." );
@@ -314,15 +566,15 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
         shouldCreateSwap = availableSpaceB > requiredSpaceB;
     }
 
-    qint64 lastSectorForRoot = lastUsableSector;
+    qint64 lastSectorForRoot = lastSystemSector;
     if ( shouldCreateSwap )
     {
         const quint64 swapSectorCount = suggestedSwapSizeB / sectorSize + 1;
-        const qint64 availableSectors = lastUsableSector - firstFreeSector + 1;
+        const qint64 availableSectors = lastSystemSector - firstFreeSector + 1;
         if ( availableSectors <= 0
              || swapSectorCount > quint64( availableSectors )
              || swapSectorCount > quint64( std::numeric_limits< qint64 >::max() )
-             || firstFreeSector > lastUsableSector - qint64( swapSectorCount ) )
+             || firstFreeSector > lastSystemSector - qint64( swapSectorCount ) )
         {
             const QString message = QStringLiteral( "The requested swap size does not fit the verified usable-sector range." );
             if ( error )
@@ -349,7 +601,7 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
                                                             FileSystem::LinuxSwap,
                                                             QStringLiteral( "swap" ),
                                                             lastSectorForRoot + 1,
-                                                            lastUsableSector,
+                                                            lastSystemSector,
                                                             KPM_PARTITION_FLAG( None ) );
         }
         else
@@ -360,7 +612,7 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
                                                                      FileSystem::LinuxSwap,
                                                                      QStringLiteral( "swap" ),
                                                                      lastSectorForRoot + 1,
-                                                                     lastUsableSector,
+                                                                     lastSystemSector,
                                                                      o.luksFsType,
                                                                      o.luksPassphrase,
                                                                      KPM_PARTITION_FLAG( None ) );
@@ -382,6 +634,30 @@ doAutopartition( PartitionCoreModule* core, Device* dev, Choices::AutoPartitionO
             swapPartition->setLabel( gs->value( "swapPartitionName" ).toString() );
         }
         core->createPartition( dev, swapPartition );
+    }
+
+    if ( reserveRecovery )
+    {
+        Partition* recovery = KPMHelpers::createNewPartition( dev->partitionTable(),
+                                                             *dev,
+                                                             PartitionRole( PartitionRole::Primary ),
+                                                             FileSystem::Ext4,
+                                                             QStringLiteral( "BBTTMS-Recovery" ),
+                                                             lastSystemSector + 1,
+                                                             recoveryEnd - 1,
+                                                             KPM_PARTITION_FLAG( None ) );
+        if ( !recovery )
+        {
+            if ( error )
+            {
+                *error = QStringLiteral( "The Live recovery partition could not be represented by the backend." );
+            }
+            core->revertDevice( dev );
+            return false;
+        }
+        PartitionInfo::setFormat( recovery, true );
+        PartitionInfo::setRecovery( recovery );
+        core->createPartition( dev, recovery );
     }
 
     core->dumpQueue();

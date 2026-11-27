@@ -287,6 +287,11 @@ Config::setHostName( const QString& host )
         cDebug() << "Ignoring hostname" << host << "No hostname will be set.";
         return;
     }
+    if ( !m_hostnameEditable && !m_hostname.isEmpty() && host != m_hostname )
+    {
+        cWarning() << "Ignoring attempt to change the configured random hostname.";
+        return;
+    }
     if ( host != m_hostname )
     {
         m_customHostName = !host.isEmpty();
@@ -1029,6 +1034,7 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
         QVariantMap hostnameSettings = Calamares::getSubMap( configurationMap, "hostname", ok );
 
         m_hostnameAction = getHostNameAction( hostnameSettings );
+        m_hostnameEditable = Calamares::getBool( hostnameSettings, "editable", true );
         m_writeEtcHosts = Calamares::getBool( hostnameSettings, "writeHostsFile", true );
         m_hostnameTemplate
             = Calamares::getString( hostnameSettings, "template", QStringLiteral( "${first}-${product}" ) );

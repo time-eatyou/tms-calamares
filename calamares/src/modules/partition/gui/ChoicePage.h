@@ -28,6 +28,7 @@ class QBoxLayout;
 class QComboBox;
 class QLabel;
 class QListView;
+class QPushButton;
 
 namespace Calamares
 {
@@ -100,6 +101,8 @@ private slots:
     void onEncryptWidgetStateChanged();
     void onHomeCheckBoxStateChanged();
     void onHybridBootloaderStateChanged();
+    void onDriveActivated( int index );
+    void onCreateRaid1Clicked();
 
     /// @brief Calls applyActionChoice() as needed.
     void onActionChanged();
@@ -119,6 +122,7 @@ private:
      * to the panel's widget.
      */
     QWidget* createBootloaderPanel();
+    void syncBootLoaderWithSelectedDevice();
     Device* selectedDevice();
 
     /* Change the UI depending on the device selected. */
@@ -134,6 +138,7 @@ private:
     void doAlongsideApply();
     void setupEfiSystemPartitionSelector();
     void restoreSelectedDevice();
+    void selectDeviceAndApplyAutomaticPartitioning( const QString& devicePath );
 
     // Translations support
     void updateSwapChoicesTr();
@@ -148,6 +153,7 @@ private:
 
     bool m_isEfi;
     QComboBox* m_drivesCombo;
+    QPushButton* m_createRaid1Button = nullptr;
 
     QButtonGroup* m_grp;
     Calamares::Widgets::PrettyRadioButton* m_alongsideButton;
@@ -173,11 +179,13 @@ private:
     int m_lastSelectedDeviceIndex = -1;
     QString m_lastSelectedDevicePath;
     QString m_lastSelectedDeviceIdentity;
+    QString m_previousSelectedDeviceIdentity;
     int m_osproberEntriesCount = -1;
     QString m_osproberOneEntryName;
 
     bool m_enableEncryptionWidget = false;
     bool m_preCheckActivated = false;
+    bool m_storageTransition = false;
 
     QMutex m_coreMutex;
 };

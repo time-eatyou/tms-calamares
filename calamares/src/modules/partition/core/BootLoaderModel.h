@@ -12,7 +12,7 @@
 #define BOOTLOADERMODEL_H
 
 #include <QList>
-#include <QMutex>
+#include <QRecursiveMutex>
 #include <QStandardItemModel>
 
 class Device;
@@ -57,7 +57,10 @@ public:
 
 private:
     DeviceList m_devices;
-    mutable QMutex m_lock;
+    // QStandardItemModel emits synchronous reset/row signals while it is
+    // updated. Views may respond by calling data() on this model before the
+    // update returns, so the model lock must allow same-thread re-entry.
+    mutable QRecursiveMutex m_lock;
 
     void createMbrItems();
     void updateInternal();

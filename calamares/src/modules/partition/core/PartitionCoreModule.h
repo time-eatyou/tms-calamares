@@ -96,7 +96,7 @@ public:
      * structures.
      * This function is thread safe.
      */
-    void init();
+    void init( bool enableOsProber = true );
 
     /**
      * @brief deviceModel returns a model which exposes a list of available
@@ -150,6 +150,21 @@ public:
     void deletePartition( Device* device, Partition* partition );
 
     void formatPartition( Device* device, Partition* partition );
+
+    /** Validate the complete boot and storage plan for a direct RAID1 root. */
+    bool validateRaidInstallation( QString* error = nullptr ) const;
+
+    /** Permanently stop one verified RAID1 and clear metadata on all members. */
+    bool dismantleRaidForDisk( const QString& diskNode,
+                               QString* arrayNode = nullptr,
+                               QString* error = nullptr,
+                               bool deferUntilInstall = false );
+
+    /** Create a new bootable RAID1 layout on exactly two verified physical disks. */
+    bool createRaid1ForDisks( const QStringList& diskNodes,
+                              QString* arrayNode = nullptr,
+                              QString* error = nullptr,
+                              bool deferUntilInstall = false );
 
     void setFilesystemLabel( Device* device, Partition* partition, const QString& newLabel );
 
@@ -272,6 +287,7 @@ private:
     BootLoaderModel* m_bootLoaderModel;
     bool m_hasRootMountPoint = false;
     bool m_isDirty = false;
+    bool m_enableOsProber = true;
     QString m_bootLoaderInstallPath;
     PartitionLayout m_partLayout;
     DirFSRestrictLayout m_dirFSRestrictLayout;

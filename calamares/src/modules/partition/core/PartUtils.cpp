@@ -32,6 +32,9 @@
 #include <QProcess>
 #include <QTemporaryDir>
 
+#include <signal.h>
+#include <unistd.h>
+
 using Calamares::Partition::isPartitionFreeSpace;
 using Calamares::Partition::isPartitionNew;
 
@@ -357,6 +360,11 @@ runOsprober( DeviceModel* dm )
     QProcess osprober;
     osprober.setProgram( "os-prober" );
     osprober.setProcessChannelMode( QProcess::SeparateChannels );
+#if QT_VERSION >= QT_VERSION_CHECK( 6, 0, 0 )
+    osprober.setChildProcessModifier( [] { ::setpgid( 0, 0 ); } );
+#else
+    osprober.setCreateProcessArgumentsModifier( []( QProcess::CreateProcessArguments* ) { ::setpgid( 0, 0 ); } );
+#endif
     osprober.start();
     if ( !osprober.waitForStarted() )
     {
@@ -365,6 +373,23 @@ runOsprober( DeviceModel* dm )
     else if ( !osprober.waitForFinished( 60000 ) )
     {
         cError() << "os-prober timed out.";
+        // os-prober is a shell script and may have descendants probing a
+        // partition. Stop the whole process group so those descendants cannot
+        // keep a target partition open after this QProcess goes out of scope.
+        const qint64 processGroup = osprober.processId();
+        if ( processGroup > 0 )
+        {
+            ::kill( -static_cast< pid_t >( processGroup ), SIGTERM );
+        }
+        if ( !osprober.waitForFinished( 2000 ) )
+        {
+            if ( processGroup > 0 )
+            {
+                ::kill( -static_cast< pid_t >( processGroup ), SIGKILL );
+            }
+            osprober.kill();
+            osprober.waitForFinished( 2000 );
+        }
     }
     else
     {

@@ -454,6 +454,8 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
     m_allowZfsEncryption = Calamares::getBool( configurationMap, "allowZfsEncryption", true );
 
     m_allowManualPartitioning = Calamares::getBool( configurationMap, "allowManualPartitioning", true );
+    m_enableOsProber = Calamares::getBool( configurationMap, "enableOsProber", true );
+    m_autoSelectBootloaderTarget = Calamares::getBool( configurationMap, "autoSelectBootloaderTarget", false );
     m_preCheckEncryption = Calamares::getBool( configurationMap, "preCheckEncryption", false );
     m_showNotEncryptedBootMessage = Calamares::getBool( configurationMap, "showNotEncryptedBootMessage", true );
     m_requiredPartitionTableType = Calamares::getStringList( configurationMap, "requiredPartitionTableType" );
@@ -468,6 +470,7 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
 
     Calamares::GlobalStorage* gs = Calamares::JobQueue::instance()->globalStorage();
     gs->insert( "armInstall", Calamares::getBool( configurationMap, "armInstall", false ) );
+    gs->insert( "recoveryPartitionMiB", configurationMap.value( "recoveryPartitionMiB" ) );
     fillGSConfigurationEFI( gs, configurationMap );
     fillConfigurationFSTypes( configurationMap );
 }

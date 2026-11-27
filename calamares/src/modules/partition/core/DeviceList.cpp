@@ -20,6 +20,7 @@
 #include <kpmcore/backend/corebackend.h>
 #include <kpmcore/backend/corebackendmanager.h>
 #include <kpmcore/core/device.h>
+#include <kpmcore/core/lvmdevice.h>
 #include <kpmcore/core/partition.h>
 #include <kpmcore/core/softwareraid.h>
 
@@ -132,6 +133,41 @@ isProtectedRaidMember( const QString& deviceNode )
     return PartitionRaid::isSnapshotMember( queue->globalStorage()->value( "storageRaidSnapshot" ).toList(), deviceNode );
 }
 
+static QString
+physicalDiskForRaidMember( const QString& member )
+{
+    const QString sys = QStringLiteral( "/sys/class/block/" ) + QFileInfo( member ).fileName();
+    if ( !QFile::exists( sys + QStringLiteral( "/partition" ) ) )
+    {
+        return member;
+    }
+    const QString parent = QFileInfo( QFileInfo( sys ).canonicalFilePath() ).dir().dirName();
+    return parent.isEmpty() ? QString() : QStringLiteral( "/dev/" ) + parent;
+}
+
+/** All detected RAID member disks remain visible for the explicit confirmation workflow. */
+static bool
+isSelectableRaidMemberDisk( const QString& deviceNode )
+{
+    auto* queue = Calamares::JobQueue::instance();
+    if ( !queue || !queue->globalStorage() )
+    {
+        return false;
+    }
+    for ( const QVariant& entry : queue->globalStorage()->value( "storageRaidSnapshot" ).toList() )
+    {
+        const QVariantMap array = entry.toMap();
+        for ( const QString& member : array.value( "members" ).toStringList() )
+        {
+            if ( physicalDiskForRaidMember( member ) == deviceNode )
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 using DeviceList = QList< Device* >;
 
 static inline DeviceList::iterator
@@ -156,18 +192,36 @@ getDevices( DeviceType which )
 
     // KPMcore's volume-manager RAID model describes members. Installation
     // needs the array block node itself, including a whole-device filesystem.
-    for ( auto*& device : devices )
+    for ( auto it = devices.begin(); it != devices.end(); )
     {
-        if ( !device ) { continue; }
+        Device* device = *it;
+        if ( device && device->capacity() <= 0 )
+        {
+            cWarning() << "Removing device with invalid capacity before RAID rescan" << device->deviceNode();
+            it = erase( devices, it );
+            continue;
+        }
+        if ( !device )
+        {
+            ++it;
+            continue;
+        }
         const QString sys = "/sys/class/block/" + QFileInfo( QFileInfo( device->deviceNode() ).canonicalFilePath() ).fileName();
         if ( QDir( sys + "/md" ).exists() )
         {
             if ( auto* array = backend->scanDevice( device->deviceNode() ) )
             {
                 delete device;
-                device = array;
+                *it = array;
+                if ( array->capacity() <= 0 )
+                {
+                    cWarning() << "Removing RAID device with invalid capacity" << array->deviceNode();
+                    it = erase( devices, it );
+                    continue;
+                }
             }
         }
+        ++it;
     }
 
     /* The list of devices is cleaned up for use:
@@ -224,12 +278,15 @@ getDevices( DeviceType which )
             cDebug() << Logger::SubEntry << "Removing floppy disk" << it;
             it = removeInAllModes( devices, it );
         }
-        else if ( ( *it )->type() == Device::Type::LVM_Device )
+        else if ( ( *it )->type() == Device::Type::LVM_Device
+                  || dynamic_cast< LvmDevice* >( *it )
+                  || QFileInfo( ( *it )->deviceNode() ).isDir() )
         {
             cDebug() << Logger::SubEntry << "Removing LVM volume group" << it;
             it = removeInAllModes( devices, it );
         }
-        else if ( isProtectedRaidMember( ( *it )->deviceNode() ) )
+        else if ( isProtectedRaidMember( ( *it )->deviceNode() )
+                  && !isSelectableRaidMemberDisk( ( *it )->deviceNode() ) )
         {
             cDebug() << Logger::SubEntry << "Removing software RAID member from ordinary device choices" << it;
             it = removeInAllModes( devices, it );

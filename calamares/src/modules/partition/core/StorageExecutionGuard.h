@@ -37,6 +37,10 @@ bool planReleaseOrder( const QMap< QString, QStringList >& providers,
                        QString* reason = nullptr );
 bool rememberDevice( const Device* device, QString* reason = nullptr );
 bool validatePlannedDevice( const QString& node, QString* reason = nullptr );
+// A confirmed whole-disk erase may replace any existing partition metadata,
+// including metadata which was already damaged when the device was scanned.
+// Device identity, geometry and live-media protection are still enforced.
+bool validateWholeDiskErase( const QString& node, QString* reason = nullptr );
 QJsonObject scannedTable( const QString& node );
 bool validateRaidState( const QVariantMap& plan, QString* reason = nullptr );
 bool mountDeviceNumbers( const QStringList& fields, QSet< QString >& ids, QString* reason = nullptr );
@@ -51,7 +55,9 @@ bool verifyPartition( const QString& disk,
                       const QString& type,
                       QString* reason = nullptr );
 bool parseBlockIdentity( const QByteArray& json, ExecutionIdentity& identity, QString* reason = nullptr );
+bool parseSfdiskTable( const QByteArray& output, QJsonObject& table, QString* reason = nullptr );
 bool sameIdentity( const ExecutionIdentity& expected, const ExecutionIdentity& actual );
+QString canonicalMdUuid( const QString& uuid );
 
 ExecutionIdentity captureExecutionIdentity( const Device* device );
 bool matchesExecutionIdentity( const Device* device, const ExecutionIdentity& expected, QString* reason = nullptr );

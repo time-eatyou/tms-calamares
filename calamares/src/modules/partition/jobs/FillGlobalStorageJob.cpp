@@ -89,6 +89,10 @@ mapForPartition( Partition* partition, const QString& uuid )
     map[ "partlabel" ] = partition->label();
     map[ "partuuid" ] = partition->uuid();
     map[ "mountPoint" ] = PartitionInfo::mountPoint( partition );
+    if ( PartitionInfo::isRecovery( partition ) )
+    {
+        map[ "recovery" ] = true;
+    }
     map[ "fsName" ] = userVisibleFS( partition->fileSystem() );
     map[ "fs" ] = untranslatedFS( partition->fileSystem() );
     map[ "parttype" ] = partition->type();
@@ -293,7 +297,18 @@ FillGlobalStorageJob::prettyDescription() const
 
     if ( auto* queue = Calamares::JobQueue::instance(); queue && queue->globalStorage() )
     {
-        const QVariantList raidSnapshot = queue->globalStorage()->value( "storageRaidSnapshot" ).toList();
+        const QVariantMap deferred = queue->globalStorage()->value( "storageDeferredRaid1Create" ).toMap();
+        if ( !deferred.isEmpty() )
+        {
+            lines.append( tr( "Create software RAID1 from <strong>%1</strong>, then install on its %2 root filesystem. "
+                              "Disk changes start only after installation is confirmed.",
+                              "@info" )
+                              .arg( deferred.value( "disks" ).toStringList().join( ", " ) )
+                              .arg( deferred.value( "filesystem" ).toString() ) );
+        }
+        const QVariantList raidSnapshot = deferred.isEmpty()
+            ? queue->globalStorage()->value( "storageRaidSnapshot" ).toList()
+            : QVariantList();
         for ( const QVariant& entry : raidSnapshot )
         {
             const QVariantMap array = entry.toMap();
@@ -359,16 +374,72 @@ storeFSUse( Calamares::GlobalStorage* storage, const QVariantList& partitions )
     }
 }
 
+static QString
+filesystemUuid( const QString& path )
+{
+    QProcess process;
+    process.start( QStringLiteral( "blkid" ),
+                   { QStringLiteral( "-s" ), QStringLiteral( "UUID" ), QStringLiteral( "-o" ),
+                     QStringLiteral( "value" ), path } );
+    process.waitForFinished( 10000 );
+    return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0
+        ? QString::fromLocal8Bit( process.readAllStandardOutput() ).trimmed()
+        : QString();
+}
+
+static QVariantMap
+deferredPartitionMap( const QString& device, const QString& mountPoint, const QString& fs, const QString& partType = {} )
+{
+    QVariantMap map;
+    map.insert( "device", device );
+    map.insert( "partlabel", QString() );
+    map.insert( "partuuid", QString() );
+    map.insert( "mountPoint", mountPoint );
+    map.insert( "fsName", fs );
+    map.insert( "fs", fs );
+    map.insert( "parttype", partType );
+    map.insert( "partattrs", QString() );
+    map.insert( "features", QVariantMap() );
+    map.insert( "uuid", filesystemUuid( device ) );
+    map.insert( "claimed", true );
+    return map;
+}
+
 Calamares::JobResult
 FillGlobalStorageJob::exec()
 {
     Calamares::GlobalStorage* storage = Calamares::JobQueue::instance()->globalStorage();
-    const auto partitions = createPartitionList();
+    QVariantList partitions = createPartitionList();
+    const QString deferredRoot = storage->value( "storageDeferredRaid1CreatedNode" ).toString();
+    if ( !deferredRoot.isEmpty() )
+    {
+        const QString fs = storage->value( "storageDeferredRaid1Filesystem" ).toString();
+        partitions.append( deferredPartitionMap( deferredRoot, QStringLiteral( "/" ), fs ) );
+        const QVariantMap plan = storage->value( "storageRaidInstallPlan" ).toMap();
+        const QVariantMap esps = plan.value( "efiPartitions" ).toMap();
+        for ( auto it = esps.cbegin(); it != esps.cend(); ++it )
+        {
+            partitions.append( deferredPartitionMap( it.value().toString(),
+                                                      it.key(),
+                                                      QStringLiteral( "fat32" ),
+                                                      QStringLiteral( "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ) ) );
+        }
+    }
     cDebug() << "Saving partition information map to GlobalStorage[\"partitions\"]";
     storage->insert( "partitions", partitions );
     storeFSUse( storage, partitions );
 
-    if ( !m_bootLoaderPath.isEmpty() )
+    const QVariantMap deferredPlan = storage->value( "storageRaidInstallPlan" ).toMap();
+    const QStringList deferredBiosTargets = deferredPlan.value( "biosTargets" ).toStringList();
+    if ( !deferredRoot.isEmpty() && !deferredBiosTargets.isEmpty() )
+    {
+        QVariantMap bootLoader;
+        bootLoader.insert( "installPath", deferredBiosTargets.first() );
+        bootLoader.insert( "stableIdentity",
+                           deferredPlan.value( "diskIdentities" ).toMap().value( deferredBiosTargets.first() ) );
+        storage->insert( "bootLoader", bootLoader );
+    }
+    else if ( !m_bootLoaderPath.isEmpty() )
     {
         QVariant var = createBootLoaderMap();
         if ( !var.isValid() )

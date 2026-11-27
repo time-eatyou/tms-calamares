@@ -308,6 +308,10 @@ ClearMountsJob::ClearMountsJob( Device* device )
     : m_deviceNode( device ? device->deviceNode() : QString() )
 {
 }
+ClearMountsJob::ClearMountsJob( const QString& deviceNode )
+    : m_deviceNode( deviceNode )
+{
+}
 QString
 ClearMountsJob::prettyName() const
 {
@@ -324,7 +328,44 @@ ClearMountsJob::exec()
     QString error;
     const auto failure = [ & ]
     { return Calamares::JobResult::error( tr( "Cannot safely release the planned storage devices." ), error ); };
-    if ( !PartitionStorage::validatePlannedDevice( m_deviceNode, &error ) )
+    const auto validateImsmRelease = [ & ]
+    {
+        const QString diskNode = m_imsmReleasePlan.value( QStringLiteral( "diskNode" ) ).toString();
+        if ( !PartitionStorage::validateWholeDiskErase( diskNode, &error ) )
+        {
+            return false;
+        }
+        const auto mdstat = Calamares::System::runCommand( { "cat", "/proc/mdstat" }, std::chrono::seconds( 5 ) );
+        const auto metadata = Calamares::System::runCommand(
+            { "mdadm", "--examine", "--verbose", "--scan", "--config=partitions" },
+            std::chrono::seconds( 30 ) );
+        if ( mdstat.getExitCode() != 0 || metadata.getExitCode() != 0 )
+        {
+            error = QStringLiteral( "Could not re-probe the IMSM topology before releasing storage holders." );
+            return false;
+        }
+        const auto current = PartitionRaid::toVariantList( PartitionRaid::mergeSnapshots(
+            PartitionRaid::parseMdstat( mdstat.getOutput() ), PartitionRaid::parseMdadmScan( metadata.getOutput() ) ) );
+        const QVariantMap actual = PartitionRaid::singleDiskImsmReleasePlan( current, diskNode, &error );
+        if ( actual.isEmpty() )
+        {
+            return false;
+        }
+        if ( actual.value( QStringLiteral( "stopNodes" ) ).toStringList()
+             != m_imsmReleasePlan.value( QStringLiteral( "stopNodes" ) ).toStringList() )
+        {
+            error = QStringLiteral( "The IMSM topology changed before storage holders were released." );
+            return false;
+        }
+        return true;
+    };
+    const auto validateTarget = [ & ]
+    {
+        return !m_imsmReleasePlan.isEmpty() ? validateImsmRelease()
+            : m_wholeDevice ? PartitionStorage::validateWholeDiskErase( m_deviceNode, &error )
+                             : PartitionStorage::validatePlannedDevice( m_deviceNode, &error );
+    };
+    if ( !validateTarget() )
     {
         return failure();
     }
@@ -353,8 +394,10 @@ ClearMountsJob::exec()
     QSet< QString > ids;
     for ( const auto& path : order )
     {
-        if ( SoftwareRAID::isRaidMember( path )
-             || ( SoftwareRAID::isRaidPath( path ) && !( raidRoot && path == m_deviceNode ) ) )
+        const bool authorizedImsmRoot = !m_imsmReleasePlan.isEmpty() && roots.contains( path );
+        if ( ( SoftwareRAID::isRaidMember( path ) && !authorizedImsmRoot )
+             || ( SoftwareRAID::isRaidPath( path )
+                  && !( ( raidRoot && path == m_deviceNode ) || authorizedImsmRoot ) ) )
         {
             error = "RAID writes require a separately verified RAID installation plan: " + path;
             return failure();
@@ -408,7 +451,10 @@ ClearMountsJob::exec()
         }
         else if ( uuid.startsWith( "LVM-" ) )
         {
-            args = { "lvchange", "--activate", "n", path };
+            // sysfs exposes holders by their kernel name (for example dm-0),
+            // which lvchange interprets as a volume-group name. Use the
+            // device-mapper name so LVM can resolve the logical volume.
+            args = { "lvchange", "--activate", "n", "/dev/mapper/" + name };
         }
         else
         {
@@ -438,7 +484,7 @@ ClearMountsJob::exec()
             return failure();
         }
     }
-    if ( !PartitionStorage::validatePlannedDevice( m_deviceNode, &error ) )
+    if ( !validateTarget() )
     {
         return failure();
     }

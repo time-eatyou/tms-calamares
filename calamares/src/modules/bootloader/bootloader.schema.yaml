@@ -23,6 +23,7 @@ properties:
     efiBootMgr: { type: string }
 
     efiBootloaderId:  { type: string }
+    recoveryImageDirectory: { type: string }
     installEFIFallback: { type: boolean }
     installHybridGRUB: { type: boolean }
     raid1EfiDirectories: { type: array, items: { type: string } }

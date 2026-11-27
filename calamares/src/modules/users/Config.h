@@ -103,6 +103,7 @@ class PLUGINDLLEXPORT Config : public Calamares::ModuleSystem::Config
     Q_PROPERTY( QString hostname READ hostname WRITE setHostName NOTIFY hostnameChanged )
     Q_PROPERTY( QString hostnameStatus READ hostnameStatus NOTIFY hostnameStatusChanged )
     Q_PROPERTY( HostNameAction hostnameAction READ hostnameAction CONSTANT )
+    Q_PROPERTY( bool hostnameEditable READ hostnameEditable CONSTANT )
 
     Q_PROPERTY( QString userPassword READ userPassword WRITE setUserPassword NOTIFY userPasswordChanged )
     Q_PROPERTY( QString userPasswordSecondary READ userPasswordSecondary WRITE setUserPasswordSecondary NOTIFY
@@ -217,6 +218,8 @@ public:
     QString hostnameStatus() const;
     /// How to write the hostname
     HostNameAction hostnameAction() const { return m_hostnameAction; }
+    /// Whether the generated hostname may be changed by the user.
+    bool hostnameEditable() const { return m_hostnameEditable; }
     /// Write /etc/hosts ?
     bool writeEtcHosts() const { return m_writeEtcHosts; }
 
@@ -372,6 +375,7 @@ private:
     QString m_activeDirectoryIP;
 
     HostNameAction m_hostnameAction = HostNameAction::EtcHostname;
+    bool m_hostnameEditable = true;
     bool m_writeEtcHosts = false;
     QString m_hostnameTemplate;
 

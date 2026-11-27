@@ -48,8 +48,11 @@
 #include <kpmcore/ops/removevolumegroupoperation.h>
 
 #include <QDir>
+#include <QFile>
 #include <QFutureWatcher>
 #include <QHeaderView>
+#include <QInputDialog>
+#include <QLineEdit>
 #include <QItemSelectionModel>
 #include <QMessageBox>
 #include <QPointer>
@@ -108,6 +111,10 @@ PartitionPage::PartitionPage( PartitionCoreModule* core, const Config & config, 
              &PartitionPage::onDeactivateVolumeGroupClicked );
     connect(
         m_ui->removeVolumeGroupButton, &QAbstractButton::clicked, this, &PartitionPage::onRemoveVolumeGroupClicked );
+    connect( m_ui->dismantleRaidButton,
+             &QAbstractButton::clicked,
+             this,
+             &PartitionPage::onDismantleRaidClicked );
     connect(
         m_ui->newPartitionTableButton, &QAbstractButton::clicked, this, &PartitionPage::onNewPartitionTableClicked );
     connect( m_ui->createButton, &QAbstractButton::clicked, this, &PartitionPage::onCreateClicked );
@@ -134,6 +141,7 @@ PartitionPage::updateButtons()
     bool allow_create = false, allow_create_table = false, allow_edit = false, allow_delete = false;
     bool currentDeviceIsVG = false, isDeactivable = false;
     bool isRemovable = false, isVGdeactivated = false;
+    bool currentDiskHasRaidMember = false;
 
     QModelIndex index = m_ui->partitionTreeView->currentIndex();
     if ( index.isValid() )
@@ -192,6 +200,43 @@ PartitionPage::updateButtons()
                 allow_create_table = false;
                 allow_create = false;
             }
+
+            if ( device->type() == Device::Type::Disk_Device )
+            {
+                const QString diskNode = device->deviceNode();
+                for ( const QVariant& entry : Calamares::JobQueue::instance()
+                                                   ->globalStorage()
+                                                   ->value( "storageRaidSnapshot" )
+                                                   .toList() )
+                {
+                    const QVariantMap array = entry.toMap();
+                    for ( const QString& member : array.value( "members" ).toStringList() )
+                    {
+                        const QString name = QFileInfo( member ).fileName();
+                        const QString sys = QStringLiteral( "/sys/class/block/" ) + name;
+                        const QString memberDisk = QFile::exists( sys + QStringLiteral( "/partition" ) )
+                            ? QStringLiteral( "/dev/" )
+                                + QFileInfo( QFileInfo( sys ).canonicalFilePath() ).dir().dirName()
+                            : member;
+                        if ( memberDisk == diskNode )
+                        {
+                            currentDiskHasRaidMember = true;
+                            break;
+                        }
+                    }
+                    if ( currentDiskHasRaidMember )
+                    {
+                        break;
+                    }
+                }
+            }
+            if ( currentDiskHasRaidMember )
+            {
+                allow_create_table = false;
+                allow_create = false;
+                allow_edit = false;
+                allow_delete = false;
+            }
         }
         else
         {
@@ -218,6 +263,8 @@ PartitionPage::updateButtons()
     m_ui->resizeVolumeGroupButton->setEnabled( currentDeviceIsVG && !isVGdeactivated );
     m_ui->deactivateVolumeGroupButton->setEnabled( currentDeviceIsVG && isDeactivable && !isVGdeactivated );
     m_ui->removeVolumeGroupButton->setEnabled( currentDeviceIsVG && isRemovable );
+    m_ui->dismantleRaidButton->setVisible( currentDiskHasRaidMember );
+    m_ui->dismantleRaidButton->setEnabled( currentDiskHasRaidMember && !m_core->isDirty() );
 }
 
 void
@@ -282,6 +329,56 @@ PartitionPage::onNewPartitionTableClicked()
     // PartionModelReset isn't emitted after createPartitionTable, so we have to manually update
     // the bootLoader index after the reset.
     updateBootLoaderIndex();
+}
+
+void
+PartitionPage::onDismantleRaidClicked()
+{
+    const QModelIndex index = m_core->deviceModel()->index( m_ui->deviceComboBox->currentIndex(), 0 );
+    Device* device = index.isValid() ? m_core->deviceModel()->deviceForIndex( index ) : nullptr;
+    if ( !device || device->type() != Device::Type::Disk_Device )
+    {
+        return;
+    }
+    const QString diskNode = device->deviceNode();
+    const auto answer = QMessageBox::warning(
+        this,
+        tr( "Plan software RAID dismantling" ),
+        tr( "This records a plan to stop the RAID1 containing %1 and clear RAID metadata from every member. "
+            "No disk operation runs now; the plan runs only after installation starts. Continue?" )
+            .arg( diskNode ),
+        QMessageBox::Yes | QMessageBox::Cancel,
+        QMessageBox::Cancel );
+    if ( answer != QMessageBox::Yes )
+    {
+        return;
+    }
+    bool accepted = false;
+    const QString confirmation = QInputDialog::getText(
+        this,
+        tr( "Confirm RAID destruction" ),
+        tr( "Type the selected disk path %1 to confirm:" ).arg( diskNode ),
+        QLineEdit::Normal,
+        QString(),
+        &accepted );
+    if ( !accepted || confirmation.trimmed() != diskNode )
+    {
+        return;
+    }
+
+    QString arrayNode;
+    QString error;
+    if ( !m_core->dismantleRaidForDisk( diskNode, &arrayNode, &error, true ) )
+    {
+        QMessageBox::critical( this, tr( "RAID was not dismantled" ), error );
+        return;
+    }
+    QMessageBox::information(
+        this,
+        tr( "RAID dismantling planned" ),
+        tr( "%1 remains unchanged. Its member %2 will only be released when installation starts. "
+            "Use automatic partitioning to configure the member disk for installation." )
+            .arg( arrayNode, diskNode ) );
 }
 
 bool

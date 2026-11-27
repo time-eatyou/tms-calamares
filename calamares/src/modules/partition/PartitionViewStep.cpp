@@ -78,7 +78,7 @@ void
 PartitionViewStep::initPartitionCoreModule()
 {
     Q_ASSERT( m_core );
-    m_core->init();
+    m_core->init( m_config->enableOsProber() );
 }
 
 void

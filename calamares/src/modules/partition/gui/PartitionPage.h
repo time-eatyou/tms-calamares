@@ -58,6 +58,7 @@ private:
     PartitionCoreModule* m_core;
     void updateButtons();
     void onNewPartitionTableClicked();
+    void onDismantleRaidClicked();
     void onNewVolumeGroupClicked();
     void onResizeVolumeGroupClicked();
     void onDeactivateVolumeGroupClicked();

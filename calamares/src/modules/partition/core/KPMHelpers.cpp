@@ -371,7 +371,11 @@ execute( Operation& operation, const QString& failureMessage, Device* targetDevi
              || !PartitionStorage::validateRaidState( plan, &probeError ) )
         { return Calamares::JobResult::error( failureMessage, probeError ); }
     }
-    if ( !PartitionStorage::validatePlannedDevice( expected.deviceNode, &probeError ) )
+    const bool replacingWholeTable = dynamic_cast< CreatePartitionTableOperation* >( &operation );
+    const bool targetValid = replacingWholeTable
+        ? PartitionStorage::validateWholeDiskErase( expected.deviceNode, &probeError )
+        : PartitionStorage::validatePlannedDevice( expected.deviceNode, &probeError );
+    if ( !targetValid )
     {
         return Calamares::JobResult::error( failureMessage, probeError );
     }
@@ -382,7 +386,7 @@ execute( Operation& operation, const QString& failureMessage, Device* targetDevi
     if ( targetPartition && !targetPartition->partitionPath().isEmpty()
          && ( !dynamic_cast< NewOperation* >( &operation ) || QFileInfo::exists( targetPartition->partitionPath() ) ) )
     { writePaths.append( targetPartition->partitionPath() ); }
-    if ( dynamic_cast< CreatePartitionTableOperation* >( &operation ) )
+    if ( replacingWholeTable )
     {
         const QDir sys( "/sys/class/block/" + QFileInfo( expected.deviceNode ).fileName() );
         for ( const QString& name : sys.entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
@@ -430,7 +434,7 @@ execute( Operation& operation, const QString& failureMessage, Device* targetDevi
     }
     if ( executed )
     {
-        if ( dynamic_cast< CreatePartitionTableOperation* >( &operation ) )
+        if ( replacingWholeTable )
         {
             const QString type = targetDevice->partitionTable()->type() == PartitionTable::gpt ? "gpt" : "dos";
             if ( !PartitionStorage::verifyEmptyTable( expected.deviceNode, type, &probeError ) )
@@ -441,8 +445,7 @@ execute( Operation& operation, const QString& failureMessage, Device* targetDevi
         { return Calamares::JobResult::error( failureMessage, probeError ); }
         // Compare only partitions targeted by this operation. Other preview
         // partitions may describe future operations and must not be rescanned.
-        if ( !dynamic_cast< CreatePartitionTableOperation* >( &operation )
-             && !dynamic_cast< DeleteOperation* >( &operation ) )
+        if ( !replacingWholeTable && !dynamic_cast< DeleteOperation* >( &operation ) )
         {
             for ( auto it = PartitionIterator::begin( targetDevice ); it != PartitionIterator::end( targetDevice ); ++it )
             {

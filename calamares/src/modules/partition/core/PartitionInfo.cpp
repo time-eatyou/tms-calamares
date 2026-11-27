@@ -26,6 +26,7 @@ static const char MOUNT_POINT_PROPERTY[] = "_calamares_mountPoint";
 static const char FORMAT_PROPERTY[] = "_calamares_format";
 static const char FLAGS_PROPERTY[] = "_calamares_flags";
 static const char LABEL_PROPERTY[] = "_calamares_label";
+static const char RECOVERY_PROPERTY[] = "_calamares_recovery";
 
 QString
 mountPoint( const Partition* partition )
@@ -94,6 +95,18 @@ setLabel( Partition* partition, const QString& value )
 }
 
 
+bool
+isRecovery( const Partition* partition )
+{
+    return partition->property( RECOVERY_PROPERTY ).toBool();
+}
+
+void
+setRecovery( Partition* partition )
+{
+    partition->setProperty( RECOVERY_PROPERTY, true );
+}
+
 void
 reset( Partition* partition )
 {
@@ -102,6 +115,7 @@ reset( Partition* partition )
     partition->setProperty( FORMAT_PROPERTY, QVariant() );
     partition->setProperty( FLAGS_PROPERTY, QVariant() );
     partition->setProperty( LABEL_PROPERTY, QVariant() );
+    partition->setProperty( RECOVERY_PROPERTY, QVariant() );
 }
 
 bool

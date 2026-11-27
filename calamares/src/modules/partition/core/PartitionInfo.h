@@ -48,6 +48,9 @@ void setFlags( Partition* partition, PartitionTable::Flags f );
 QString label( const Partition* partition );
 void setLabel( Partition* partition, const QString& value );
 
+bool isRecovery( const Partition* partition );
+void setRecovery( Partition* partition );
+
 void reset( Partition* partition );
 
 /**

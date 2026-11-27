@@ -42,14 +42,8 @@ BootLoaderModel::~BootLoaderModel() {}
 void
 BootLoaderModel::init( const QList< Device* >& devices )
 {
-    beginResetModel();
-    blockSignals( true );
-
     m_devices = devices;
     updateInternal();
-
-    blockSignals( false );
-    endResetModel();
 }
 
 void
@@ -65,11 +59,7 @@ BootLoaderModel::createMbrItems()
 void
 BootLoaderModel::update()
 {
-    beginResetModel();
-    blockSignals( true );
     updateInternal();
-    blockSignals( false );
-    endResetModel();
 }
 
 

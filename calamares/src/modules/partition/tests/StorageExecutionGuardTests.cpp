@@ -16,12 +16,14 @@ private Q_SLOTS:
     void rejectsNullModel();
     void rejectsEmptyProbeTarget();
     void parsesRealGeometry();
+    void parsesSfdiskJsonAfterDiagnostic();
     void rejectsInvalidProbe_data();
     void rejectsInvalidProbe();
     void rejectsReusedDeviceNode();
     void identifiesVirtualDiskSlot();
     void ordersSharedDependencies();
     void rejectsForeignProviders();
+    void normalizesMdUuidFormats();
 };
 
 void
@@ -54,6 +56,18 @@ StorageExecutionGuardTests::parsesRealGeometry()
         R"({"blockdevices":[{"path":"/dev/sda","maj:min":"8:0","size":2199023255552,"log-sec":4096}]})", actual ) );
     QCOMPARE( actual.logicalSectors, 536870912LL );
     QCOMPARE( actual.capacity, 2199023255552LL );
+}
+void
+StorageExecutionGuardTests::parsesSfdiskJsonAfterDiagnostic()
+{
+    const QByteArray output = R"(GPT PMBR size mismatch (234441647 != 233308159) will be corrected by write.
+{"partitiontable":{"label":"dos","device":"/dev/sda","sectorsize":512,"partitions":[{"node":"/dev/sda1","type":"ee"}]}}
+)";
+    QJsonObject table;
+    QString reason;
+    QVERIFY2( PartitionStorage::parseSfdiskTable( output, table, &reason ), qPrintable( reason ) );
+    QCOMPARE( table.value( QStringLiteral( "label" ) ).toString(), QStringLiteral( "dos" ) );
+    QCOMPARE( table.value( QStringLiteral( "device" ) ).toString(), QStringLiteral( "/dev/sda" ) );
 }
 void
 StorageExecutionGuardTests::rejectsInvalidProbe_data()
@@ -139,6 +153,16 @@ StorageExecutionGuardTests::rejectsForeignProviders()
     QVERIFY( !PartitionStorage::planReleaseOrder( graph, { "selected" }, order, &reason ) );
     QVERIFY( order.isEmpty() );
     QVERIFY( !reason.isEmpty() );
+}
+
+void
+StorageExecutionGuardTests::normalizesMdUuidFormats()
+{
+    const QString mdadm = QStringLiteral( "740f5e51:4fe655a8:39b8acfa:1bc54005" );
+    const QString sysfs = QStringLiteral( "740f5e51-4fe6-55a8-39b8-acfa1bc54005" );
+    QCOMPARE( PartitionStorage::canonicalMdUuid( mdadm ), PartitionStorage::canonicalMdUuid( sysfs ) );
+    QCOMPARE( PartitionStorage::canonicalMdUuid( mdadm ), QStringLiteral( "740f5e514fe655a839b8acfa1bc54005" ) );
+    QVERIFY( PartitionStorage::canonicalMdUuid( QStringLiteral( "740f-invalid" ) ).isEmpty() );
 }
 
 QTEST_GUILESS_MAIN( StorageExecutionGuardTests )

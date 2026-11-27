@@ -12,6 +12,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QSet>
+#include <QThread>
 #include <functional>
 #include <kpmcore/core/device.h>
 #include <limits>
@@ -41,28 +42,33 @@ fail( QString* reason, const QString& message )
     return false;
 }
 bool
-readState( const QString& node, Snapshot& state, QString* reason )
+readIdentity( const QString& node, ExecutionIdentity& identity, QString* reason )
 {
     const auto block = Calamares::System::runCommand(
         { "lsblk", "--json", "--bytes", "--nodeps", "--output", "PATH,MAJ:MIN,SIZE,LOG-SEC,PTTYPE", node },
         std::chrono::seconds( 15 ) );
-    if ( block.getExitCode() != 0 || !parseBlockIdentity( block.getOutput().toUtf8(), state.identity, reason ) )
+    if ( block.getExitCode() != 0 || !parseBlockIdentity( block.getOutput().toUtf8(), identity, reason ) )
     {
         return fail( reason, "Cannot read block geometry for " + node + ": " + block.getOutput() );
     }
-    state.identity.deviceNode = node;
-    state.identity.stableId = stableIdentityForNode( node );
-    if ( state.identity.stableId.isEmpty() )
+    identity.deviceNode = node;
+    identity.stableId = stableIdentityForNode( node );
+    if ( identity.stableId.isEmpty() )
     {
         return fail( reason, "No unique persistent device identity for " + node );
     }
-    const auto table = Calamares::System::runCommand( { "sfdisk", "--json", node }, std::chrono::seconds( 15 ) );
-    QJsonParseError error;
-    const auto doc = QJsonDocument::fromJson( table.getOutput().toUtf8(), &error );
-    if ( table.getExitCode() == 0 && error.error == QJsonParseError::NoError
-         && doc.object().value( "partitiontable" ).isObject() )
+    return true;
+}
+bool
+readState( const QString& node, Snapshot& state, QString* reason )
+{
+    if ( !readIdentity( node, state.identity, reason ) )
     {
-        state.table = doc.object().value( "partitiontable" ).toObject();
+        return false;
+    }
+    const auto table = Calamares::System::runCommand( { "sfdisk", "--json", node }, std::chrono::seconds( 15 ) );
+    if ( table.getExitCode() == 0 && parseSfdiskTable( table.getOutput().toUtf8(), state.table, reason ) )
+    {
     }
     else
     {
@@ -70,6 +76,7 @@ readState( const QString& node, Snapshot& state, QString* reason )
         // this is an unpartitioned device, rather than treating probe failure as absence.
         const auto signatures
             = Calamares::System::runCommand( { "wipefs", "--json", "--no-act", node }, std::chrono::seconds( 15 ) );
+        QJsonParseError error;
         const auto signatureDoc = QJsonDocument::fromJson( signatures.getOutput().toUtf8(), &error );
         if ( signatures.getExitCode() != 0 || error.error != QJsonParseError::NoError
              || !signatureDoc.object().value( "signatures" ).isArray() )
@@ -195,6 +202,31 @@ parseBlockIdentity( const QByteArray& json, ExecutionIdentity& identity, QString
         return fail( reason, "The block probe has missing or inconsistent geometry." );
     }
     identity.logicalSectors = identity.capacity / identity.logicalSectorSize;
+    return true;
+}
+
+bool
+parseSfdiskTable( const QByteArray& output, QJsonObject& table, QString* reason )
+{
+    table = {};
+    // util-linux writes diagnostics such as a PMBR size mismatch before the
+    // requested JSON. Calamares' command wrapper combines that diagnostic with
+    // stdout, so isolate the complete JSON object instead of rejecting a table
+    // which sfdisk did successfully describe.
+    const qsizetype first = output.indexOf( '{' );
+    const qsizetype last = output.lastIndexOf( '}' );
+    if ( first < 0 || last < first )
+    {
+        return fail( reason, "The partition-table probe did not return JSON." );
+    }
+    QJsonParseError error;
+    const auto document = QJsonDocument::fromJson( output.mid( first, last - first + 1 ), &error );
+    if ( error.error != QJsonParseError::NoError
+         || !document.object().value( "partitiontable" ).isObject() )
+    {
+        return fail( reason, "The partition-table probe returned invalid JSON." );
+    }
+    table = document.object().value( "partitiontable" ).toObject();
     return true;
 }
 
@@ -383,6 +415,39 @@ validatePlannedDevice( const QString& node, QString* reason )
 }
 
 bool
+validateWholeDiskErase( const QString& node, QString* reason )
+{
+    ExecutionIdentity expected;
+    {
+        QMutexLocker locker( &mutex );
+        expected = snapshots.value( node ).identity;
+        for ( auto it = snapshots.cbegin(); it != snapshots.cend(); ++it )
+        {
+            if ( it.key() != node && !it->identity.stableId.isEmpty()
+                 && it->identity.stableId == expected.stableId )
+            {
+                return fail( reason, "Conflicting persistent device identities." );
+            }
+        }
+    }
+    if ( expected.deviceNode.isEmpty() || expected.stableId.isEmpty() || expected.capacity <= 0
+         || expected.logicalSectors <= 0 || expected.logicalSectorSize <= 0 )
+    {
+        return fail( reason, "No verified device identity for whole-disk erase: " + node );
+    }
+    ExecutionIdentity actual;
+    if ( !readIdentity( node, actual, reason ) || !verifyNotLiveDevice( node, reason ) )
+    {
+        return false;
+    }
+    if ( !sameIdentity( expected, actual ) )
+    {
+        return fail( reason, "Device identity or geometry changed since whole-disk erase was confirmed: " + node );
+    }
+    return true;
+}
+
+bool
 acceptVerifiedState( const QString& node, QString* reason )
 {
     Snapshot actual;
@@ -392,12 +457,12 @@ acceptVerifiedState( const QString& node, QString* reason )
     }
     QMutexLocker locker( &mutex );
     auto it = snapshots.find( node );
-    if ( it == snapshots.end() || !it->valid || !sameIdentity( it->identity, actual.identity )
-         || it->members != actual.members )
+    if ( it == snapshots.end() || !sameIdentity( it->identity, actual.identity ) || it->members != actual.members )
     {
         return fail( reason, "Device identity changed after writing; do not retry." );
     }
     it->table = actual.table;
+    it->valid = true;
     return true;
 }
 
@@ -433,13 +498,31 @@ validateRaidState( const QVariantMap& plan, QString* reason )
     };
     const QString state = read( sys + "/md/array_state" );
     const QString metadata = read( sys + "/md/metadata_version" );
-    if ( node.isEmpty() || plan.value( "uuid" ).toString().isEmpty()
-         || read( sys + "/md/uuid" ) != plan.value( "uuid" ).toString() || read( sys + "/md/level" ) != "raid1"
-         || ( metadata != "1.0" && metadata != "1.1" && metadata != "1.2" ) || read( sys + "/md/degraded" ) != "0"
-         || read( sys + "/md/sync_action" ) != "idle"
-         || ( state != "clean" && state != "active" && state != "readonly" && state != "read-auto" ) )
+    const QString expectedUuid = canonicalMdUuid( plan.value( "uuid" ).toString() );
+    const QString actualUuid = canonicalMdUuid( read( sys + "/md/uuid" ) );
+    if ( node.isEmpty() || expectedUuid.isEmpty() || actualUuid != expectedUuid )
     {
-        return fail( reason, "RAID1 identity, metadata or state is not safe for the confirmed operation." );
+        return fail( reason, "RAID1 UUID changed or could not be verified." );
+    }
+    if ( read( sys + "/md/level" ) != "raid1" )
+    {
+        return fail( reason, "The selected array is no longer RAID1." );
+    }
+    if ( metadata != "1.0" && metadata != "1.1" && metadata != "1.2" )
+    {
+        return fail( reason, "The RAID1 metadata format is unsupported." );
+    }
+    if ( read( sys + "/md/degraded" ) != "0" )
+    {
+        return fail( reason, "The RAID1 array became degraded." );
+    }
+    if ( read( sys + "/md/sync_action" ) != "idle" )
+    {
+        return fail( reason, "The RAID1 array is synchronizing or reshaping." );
+    }
+    if ( state != "clean" && state != "active" && state != "readonly" && state != "read-auto" )
+    {
+        return fail( reason, "The RAID1 array state is not safe for the confirmed operation: " + state );
     }
     const auto members = plan.value( "memberIdentities" ).toMap();
     QStringList actualMembers;
@@ -454,14 +537,37 @@ validateRaidState( const QVariantMap& plan, QString* reason )
     }
     for ( auto it = members.cbegin(); it != members.cend(); ++it )
     {
+        struct stat memberStat;
+        const QByteArray memberPath = QFile::encodeName( it.key() );
+        const QString memberSys = "/sys/class/block/" + QFileInfo( it.key() ).fileName();
         if ( !actualMembers.contains( it.key() ) || it.value().toString().isEmpty()
              || stableIdentityForNode( it.key() ) != it.value().toString()
-             || !QFile::exists( "/sys/class/block/" + QFileInfo( it.key() ).fileName() + "/partition" ) )
+             || ::stat( memberPath.constData(), &memberStat ) != 0 || !S_ISBLK( memberStat.st_mode )
+             || QFileInfo( memberSys ).canonicalFilePath().isEmpty() )
         {
-            return fail( reason, "A RAID1 partition member changed or is unsupported: " + it.key() );
+            return fail( reason, "A RAID1 member changed or is unsupported: " + it.key() );
         }
     }
     return true;
+}
+
+QString
+canonicalMdUuid( const QString& uuid )
+{
+    QString result;
+    result.reserve( 32 );
+    for ( const QChar character : uuid.trimmed().toLower() )
+    {
+        if ( character.isDigit() || ( character >= QLatin1Char( 'a' ) && character <= QLatin1Char( 'f' ) ) )
+        {
+            result.append( character );
+        }
+        else if ( character != QLatin1Char( ':' ) && character != QLatin1Char( '-' ) )
+        {
+            return {};
+        }
+    }
+    return result.size() == 32 ? result : QString();
 }
 
 bool
@@ -579,13 +685,50 @@ verifyEmptyTable( const QString& node, const QString& type, QString* reason )
     {
         return fail( reason, "The new partition table does not match the plan." );
     }
-    const QDir sys( "/sys/class/block/" + QFileInfo( node ).fileName() );
-    for ( const QString& name : sys.entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
+    const QString diskName = QFileInfo( QFileInfo( node ).canonicalFilePath() ).fileName();
+    const QDir sys( "/sys/class/block/" + diskName );
+    auto partitionNodes = [ & ]
     {
-        if ( QFile::exists( sys.filePath( name + "/partition" ) ) )
+        QStringList nodes;
+        for ( const QString& name : sys.entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
         {
-            return fail( reason, "Old kernel partition nodes remain after creating the table." );
+            if ( QFile::exists( sys.filePath( name + "/partition" ) ) )
+            {
+                nodes.append( "/dev/" + name );
+            }
         }
+        return nodes;
+    };
+    QStringList remaining = partitionNodes();
+    if ( remaining.isEmpty() )
+    {
+        return true;
+    }
+
+    // Some devices update the on-disk table before the kernel removes the old
+    // partition devices. Request another reread, settle udev, and allow a
+    // bounded grace period before treating the stale nodes as a hard failure.
+    const auto reread
+        = Calamares::System::runCommand( { "blockdev", "--rereadpt", node }, std::chrono::seconds( 15 ) );
+    const auto settle = Calamares::System::runCommand(
+        { "udevadm", "settle", "--timeout=10" }, std::chrono::seconds( 12 ) );
+    for ( int attempt = 0; attempt < 50 && !remaining.isEmpty(); ++attempt )
+    {
+        QThread::msleep( 100 );
+        remaining = partitionNodes();
+    }
+    if ( !remaining.isEmpty() )
+    {
+        QString detail = "Old kernel partition nodes remain after creating the table: " + remaining.join( ", " );
+        if ( reread.getExitCode() != 0 )
+        {
+            detail += ". blockdev --rereadpt failed: " + reread.getOutput().trimmed();
+        }
+        if ( settle.getExitCode() != 0 )
+        {
+            detail += ". udevadm settle failed: " + settle.getOutput().trimmed();
+        }
+        return fail( reason, detail );
     }
     return true;
 }

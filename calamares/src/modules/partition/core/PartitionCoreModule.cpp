@@ -53,6 +53,7 @@
 #include "utils/Logger.h"
 #include "utils/System.h"
 #include "utils/Traits.h"
+#include "utils/Units.h"
 #include "utils/Variant.h"
 
 // KPMcore
@@ -73,6 +74,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QThread>
 #include <QVariantMap>
 #include <QStandardItemModel>
 #include <QtConcurrent/QtConcurrent>
@@ -309,6 +311,24 @@ recordSoftwareRaidProbe()
     }
 }
 
+static QVariantList
+currentSoftwareRaidSnapshot( QString* error )
+{
+    const auto mdstat = Calamares::System::runCommand( { "cat", "/proc/mdstat" }, std::chrono::seconds( 5 ) );
+    const auto metadata = Calamares::System::runCommand(
+        { "mdadm", "--examine", "--verbose", "--scan", "--config=partitions" }, std::chrono::seconds( 30 ) );
+    if ( mdstat.getExitCode() != 0 || metadata.getExitCode() != 0 )
+    {
+        if ( error )
+        {
+            *error = QStringLiteral( "Could not re-probe the software RAID topology." );
+        }
+        return {};
+    }
+    return PartitionRaid::toVariantList( PartitionRaid::mergeSnapshots(
+        PartitionRaid::parseMdstat( mdstat.getOutput() ), PartitionRaid::parseMdadmScan( metadata.getOutput() ) ) );
+}
+
 PartitionCoreModule::RefreshHelper::RefreshHelper( PartitionCoreModule* module )
     : m_module( module )
 {
@@ -506,9 +526,10 @@ PartitionCoreModule::PartitionCoreModule( QObject* parent )
 
 
 void
-PartitionCoreModule::init()
+PartitionCoreModule::init( bool enableOsProber )
 {
     QMutexLocker locker( &m_revertMutex );
+    m_enableOsProber = enableOsProber;
     doInit();
 }
 
@@ -547,7 +568,15 @@ PartitionCoreModule::doInit()
 
     // The following PartUtils::runOsprober call in turn calls PartUtils::canBeResized,
     // which relies on a working DeviceModel.
-    m_osproberLines = PartUtils::runOsprober( this->deviceModel() );
+    if ( m_enableOsProber )
+    {
+        m_osproberLines = PartUtils::runOsprober( this->deviceModel() );
+    }
+    else
+    {
+        cDebug() << "Skipping os-prober because it is disabled in the partition configuration.";
+        m_osproberLines.clear();
+    }
 
     // We perform a best effort of filling out filesystem UUIDs in m_osproberLines
     // because we will need them later on in PartitionModel if partition paths
@@ -665,8 +694,12 @@ PartitionCoreModule::createPartitionTable( Device* device, PartitionTable::Table
             ? Calamares::JobQueue::instance()->globalStorage()->value( "storageRaidSnapshot" ).toList()
             : QVariantList(),
         device->deviceNode() );
+    auto* storage = Calamares::JobQueue::instance() ? Calamares::JobQueue::instance()->globalStorage() : nullptr;
+    const bool plannedRaidRelease
+        = storage && storage->value( "storageDeferredRaidDismantleDisk" ).toString() == device->deviceNode();
     if ( device->type() == Device::Type::SoftwareRAID_Device || device->type() == Device::Type::FakeRAID_Device
-         || SoftwareRAID::isRaidMember( device->deviceNode() ) || SoftwareRAID::isRaidPath( device->deviceNode() ) || knownRaidMember )
+         || ( SoftwareRAID::isRaidMember( device->deviceNode() ) && !plannedRaidRelease )
+         || SoftwareRAID::isRaidPath( device->deviceNode() ) || ( knownRaidMember && !plannedRaidRelease ) )
     {
         cError() << "Refusing ordinary partition-table creation on RAID device" << device->deviceNode();
         return false;
@@ -930,6 +963,19 @@ findEssentialLVs( const QList< PartitionCoreModule::DeviceInfo* >& infos )
 
 namespace
 {
+QString
+physicalDiskForRaidMember( const QString& member )
+{
+    const QString sys = QStringLiteral( "/sys/class/block/" ) + QFileInfo( member ).fileName();
+    if ( !QFile::exists( sys + QStringLiteral( "/partition" ) ) )
+    {
+        return member;
+    }
+    const QString canonical = QFileInfo( sys ).canonicalFilePath();
+    const QString parent = QFileInfo( canonical ).dir().dirName();
+    return parent.isEmpty() ? QString() : QStringLiteral( "/dev/" ) + parent;
+}
+
 class StoragePlanFailure : public Calamares::Job
 {
 public:
@@ -939,6 +985,175 @@ public:
     { return Calamares::JobResult::error( QStringLiteral( "Storage plan cannot be executed." ), m_error ); }
 private:
     QString m_error;
+};
+
+class DeferredRaidDismantleJob : public Calamares::Job
+{
+public:
+    DeferredRaidDismantleJob( PartitionCoreModule* core, const QString& diskNode )
+        : m_core( core )
+        , m_diskNode( diskNode )
+    {
+    }
+
+    QString prettyName() const override
+    {
+        return QCoreApplication::translate( "DeferredRaidDismantleJob", "Dismantle RAID for %1" ).arg( m_diskNode );
+    }
+
+    QString prettyStatusMessage() const override { return prettyName(); }
+
+    Calamares::JobResult exec() override
+    {
+        auto* queue = Calamares::JobQueue::instance();
+        auto* storage = queue ? queue->globalStorage() : nullptr;
+        if ( !m_core || !storage )
+        {
+            return Calamares::JobResult::error(
+                QCoreApplication::translate( "DeferredRaidDismantleJob", "The planned RAID operation is unavailable." ) );
+        }
+        storage->insert( "storageExecutingDeferredRaidDismantle", m_diskNode );
+        QString arrayNode;
+        QString error;
+        const bool ok = m_core->dismantleRaidForDisk( m_diskNode, &arrayNode, &error );
+        storage->remove( "storageExecutingDeferredRaidDismantle" );
+        if ( !ok )
+        {
+            return Calamares::JobResult::error(
+                QCoreApplication::translate( "DeferredRaidDismantleJob", "The RAID array could not be dismantled." ),
+                error );
+        }
+        storage->insert( "storageDeferredRaidDismantledDisk", m_diskNode );
+        return Calamares::JobResult::ok();
+    }
+
+private:
+    PartitionCoreModule* m_core;
+    QString m_diskNode;
+};
+
+class DeferredRaid1CreateJob : public Calamares::Job
+{
+public:
+    DeferredRaid1CreateJob( PartitionCoreModule* core, const QVariantMap& plan )
+        : m_core( core )
+        , m_plan( plan )
+    {
+    }
+
+    QString prettyName() const override
+    {
+        return QCoreApplication::translate( "DeferredRaid1CreateJob", "Create the planned RAID1 array" );
+    }
+
+    QString prettyStatusMessage() const override { return prettyName(); }
+
+    Calamares::JobResult exec() override
+    {
+        auto* queue = Calamares::JobQueue::instance();
+        auto* storage = queue ? queue->globalStorage() : nullptr;
+        if ( !m_core || !storage )
+        {
+            return Calamares::JobResult::error(
+                QCoreApplication::translate( "DeferredRaid1CreateJob", "The planned RAID1 operation is unavailable." ) );
+        }
+        const QStringList plannedDisks = m_plan.value( "disks" ).toStringList();
+        const QVariantMap plannedIdentities = m_plan.value( "diskIdentities" ).toMap();
+        for ( const QString& disk : plannedDisks )
+        {
+            if ( plannedIdentities.value( disk ).toString().isEmpty()
+                 || PartitionStorage::stableIdentityForNode( disk ) != plannedIdentities.value( disk ).toString() )
+            {
+                return Calamares::JobResult::error(
+                    QCoreApplication::translate( "DeferredRaid1CreateJob", "A planned RAID1 disk changed: %1" ).arg( disk ) );
+            }
+        }
+        storage->insert( "storageExecutingDeferredRaid1Create", true );
+        QString node;
+        QString error;
+        const bool created = m_core->createRaid1ForDisks( plannedDisks, &node, &error );
+        storage->remove( "storageExecutingDeferredRaid1Create" );
+        if ( !created )
+        {
+            return Calamares::JobResult::error(
+                QCoreApplication::translate( "DeferredRaid1CreateJob", "The planned RAID1 array could not be created." ),
+                error );
+        }
+
+        const QString fs = m_plan.value( "filesystem" ).toString().toLower();
+        QStringList format;
+        if ( fs == QStringLiteral( "ext4" ) ) { format = { QStringLiteral( "mkfs.ext4" ), QStringLiteral( "-F" ), node }; }
+        else if ( fs == QStringLiteral( "xfs" ) ) { format = { QStringLiteral( "mkfs.xfs" ), QStringLiteral( "-f" ), node }; }
+        else if ( fs == QStringLiteral( "btrfs" ) ) { format = { QStringLiteral( "mkfs.btrfs" ), QStringLiteral( "-f" ), node }; }
+        else if ( fs == QStringLiteral( "f2fs" ) ) { format = { QStringLiteral( "mkfs.f2fs" ), QStringLiteral( "-f" ), node }; }
+        else
+        {
+            return Calamares::JobResult::error(
+                QCoreApplication::translate( "DeferredRaid1CreateJob", "Unsupported RAID1 root filesystem: %1" ).arg( fs ) );
+        }
+        const auto formatted = Calamares::System::runCommand( format, std::chrono::seconds( 60 ) );
+        if ( formatted.getExitCode() != 0 )
+        {
+            return Calamares::JobResult::error(
+                QCoreApplication::translate( "DeferredRaid1CreateJob", "The RAID1 root filesystem could not be created." ),
+                formatted.getOutput().trimmed() );
+        }
+        Calamares::Partition::sync();
+
+        const QString sys = QStringLiteral( "/sys/class/block/" ) + QFileInfo( QFileInfo( node ).canonicalFilePath() ).fileName();
+        const auto read = []( const QString& path )
+        {
+            QFile file( path );
+            return file.open( QIODevice::ReadOnly ) ? QString::fromLocal8Bit( file.readAll() ).trimmed() : QString();
+        };
+        QVariantMap installPlan;
+        installPlan.insert( "devicePath", node );
+        installPlan.insert( "uuid", read( sys + QStringLiteral( "/md/uuid" ) ) );
+        QVariantMap memberIdentities;
+        for ( const auto& name : QDir( sys + QStringLiteral( "/slaves" ) ).entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
+        {
+            const QString member = QStringLiteral( "/dev/" ) + name;
+            memberIdentities.insert( member, PartitionStorage::stableIdentityForNode( member ) );
+        }
+        QVariantMap diskTables;
+        const QStringList disks = m_plan.value( "disks" ).toStringList();
+        for ( const QString& disk : disks )
+        {
+            QString tableError;
+            // createRaid1ForDisks() has just replaced the confirmed disks'
+            // partition tables. Promote that verified post-write state before
+            // exporting the boot plan; scannedTable() otherwise still returns
+            // the pre-install scan baseline and the bootloader correctly
+            // rejects the newly-created layout as an external change.
+            if ( !PartitionStorage::acceptVerifiedState( disk, &tableError ) )
+            {
+                return Calamares::JobResult::error(
+                    QCoreApplication::translate( "DeferredRaid1CreateJob",
+                                                 "The created RAID1 boot layout could not be verified." ),
+                    tableError );
+            }
+            diskTables.insert( disk, PartitionStorage::scannedTable( disk ).toVariantMap() );
+        }
+        installPlan.insert( "memberIdentities", memberIdentities );
+        installPlan.insert( "diskIdentities", m_plan.value( "diskIdentities" ) );
+        installPlan.insert( "diskTables", diskTables );
+        installPlan.insert( "efiPartitions", m_plan.value( "efiPartitions" ) );
+        installPlan.insert( "efiDirectories", m_plan.value( "efiDirectories" ) );
+        installPlan.insert( "biosTargets", m_plan.value( "biosTargets" ) );
+        if ( installPlan.value( "uuid" ).toString().isEmpty() || memberIdentities.size() != 2 )
+        {
+            return Calamares::JobResult::error(
+                QCoreApplication::translate( "DeferredRaid1CreateJob", "The created RAID1 state could not be verified." ) );
+        }
+        storage->insert( "storageRaidInstallPlan", installPlan );
+        storage->insert( "storageDeferredRaid1CreatedNode", node );
+        storage->insert( "storageDeferredRaid1Filesystem", fs );
+        return Calamares::JobResult::ok();
+    }
+
+private:
+    PartitionCoreModule* m_core;
+    QVariantMap m_plan;
 };
 
 QVariantMap makeRaidInstallPlan( const PartitionCoreModule* core, QString& error )
@@ -961,46 +1176,60 @@ QVariantMap makeRaidInstallPlan( const PartitionCoreModule* core, QString& error
     plan.insert( "uuid", read( sys + "/md/uuid" ) );
     QVariantMap members, disks, diskTables, efiPartitions;
     QStringList biosTargets, efiDirectories;
+    const auto hasBiosEmbeddingSpace = []( const QJsonObject& table, const QString& raidMember )
+    {
+        const auto partitions = table.value( "partitions" ).toArray();
+        if ( table.value( "label" ).toString() == "gpt" )
+        {
+            for ( const auto& entry : partitions )
+            {
+                const auto partition = entry.toObject();
+                if ( partition.value( "type" ).toString().compare(
+                         "21686148-6449-6e6f-744e-656564454649", Qt::CaseInsensitive ) == 0
+                     && partition.value( "node" ).toString() != raidMember
+                     && partition.value( "size" ).toVariant().toLongLong()
+                          * table.value( "sectorsize" ).toInt( 512 ) >= 8 * 1024 * 1024 )
+                {
+                    return true;
+                }
+            }
+        }
+        else if ( table.value( "label" ).toString() == "dos" && !partitions.isEmpty() )
+        {
+            for ( const auto& entry : partitions )
+            {
+                if ( entry.toObject().value( "start" ).toVariant().toLongLong()
+                     * table.value( "sectorsize" ).toInt( 512 ) < 1024 * 1024 )
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    };
     for ( const auto& name : QDir( sys + "/slaves" ).entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
     {
         const QString member = "/dev/" + name;
         members.insert( member, PartitionStorage::stableIdentityForNode( member ) );
-        const QString parent = QFileInfo( QFileInfo( "/sys/class/block/" + name ).canonicalFilePath() ).dir().dirName();
-        const QString disk = "/dev/" + parent;
+        const QString memberSys = "/sys/class/block/" + name;
+        const bool memberIsPartition = QFile::exists( memberSys + "/partition" );
+        const QString disk = memberIsPartition
+            ? "/dev/" + QFileInfo( QFileInfo( memberSys ).canonicalFilePath() ).dir().dirName()
+            : member;
         const QString identity = PartitionStorage::stableIdentityForNode( disk );
         if ( disks.contains( disk ) || identity.isEmpty() || disks.values().contains( identity )
-             || !PartitionStorage::validatePlannedDevice( disk, &error ) )
+             || ( memberIsPartition && !PartitionStorage::validatePlannedDevice( disk, &error ) ) )
         { if ( error.isEmpty() ) { error = "RAID1 boot disks must have distinct verified identities."; } return {}; }
         disks.insert( disk, identity );
         const auto table = PartitionStorage::scannedTable( disk );
-        diskTables.insert( disk, table.toVariantMap() );
         if ( !PartUtils::isEfiSystem() )
         {
-            bool bootable = false;
-            const auto partitions = table.value( "partitions" ).toArray();
-            if ( table.value( "label" ).toString() == "gpt" )
+            if ( hasBiosEmbeddingSpace( table, member ) )
             {
-                for ( const auto& entry : partitions )
-                {
-                    const auto partition = entry.toObject();
-                    if ( partition.value( "type" ).toString().compare( "21686148-6449-6e6f-744e-656564454649", Qt::CaseInsensitive ) == 0
-                         && partition.value( "node" ).toString() != member
-                         && partition.value( "size" ).toVariant().toLongLong()
-                              * table.value( "sectorsize" ).toInt( 512 ) >= 8 * 1024 * 1024 )
-                    { bootable = true; }
-                }
+                biosTargets.append( disk );
+                diskTables.insert( disk, table.toVariantMap() );
             }
-            else if ( table.value( "label" ).toString() == "dos" && !partitions.isEmpty() )
-            {
-                bootable = true;
-                for ( const auto& entry : partitions )
-                {
-                    if ( entry.toObject().value( "start" ).toVariant().toLongLong()
-                         * table.value( "sectorsize" ).toInt( 512 ) < 1024 * 1024 ) { bootable = false; }
-                }
-            }
-            if ( !bootable ) { error = "Missing independent BIOS embedding space on " + disk; return {}; }
-            biosTargets.append( disk );
         }
         else
         {
@@ -1022,6 +1251,28 @@ QVariantMap makeRaidInstallPlan( const PartitionCoreModule* core, QString& error
             efiDirectories.append( mount );
         }
     }
+    if ( !PartUtils::isEfiSystem() && biosTargets.size() != disks.size() )
+    {
+        // Whole-disk md members cannot also contain an independent GRUB BIOS
+        // embedding area. Honour the explicit boot-loader disk selected in the
+        // UI when it provides a verified embedding area (for example /dev/sda
+        // while the root filesystem lives on /dev/md126).
+        const QString bootDisk = core->bootLoaderInstallPath();
+        const QString identity = PartitionStorage::stableIdentityForNode( bootDisk );
+        const auto table = PartitionStorage::scannedTable( bootDisk );
+        if ( bootDisk.isEmpty() || identity.isEmpty() || !hasBiosEmbeddingSpace( table, QString() )
+             || !PartitionStorage::validatePlannedDevice( bootDisk, &error ) )
+        {
+            if ( error.isEmpty() )
+            {
+                error = "RAID1 needs either bootable member disks or an explicitly selected BIOS boot disk.";
+            }
+            return {};
+        }
+        disks.insert( bootDisk, identity );
+        diskTables.insert( bootDisk, table.toVariantMap() );
+        biosTargets = { bootDisk };
+    }
     plan.insert( "memberIdentities", members );
     plan.insert( "diskIdentities", disks );
     plan.insert( "diskTables", diskTables );
@@ -1034,14 +1285,498 @@ QVariantMap makeRaidInstallPlan( const PartitionCoreModule* core, QString& error
 }
 }
 
+bool
+PartitionCoreModule::validateRaidInstallation( QString* error ) const
+{
+    QString reason;
+    const QVariantMap plan = makeRaidInstallPlan( this, reason );
+    if ( plan.isEmpty() )
+    {
+        if ( reason.isEmpty() )
+        {
+            reason = QStringLiteral( "No direct RAID1 root filesystem is selected." );
+        }
+        if ( error )
+        {
+            *error = reason;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool
+PartitionCoreModule::dismantleRaidForDisk( const QString& diskNode,
+                                           QString* arrayNode,
+                                           QString* error,
+                                           bool deferUntilInstall )
+{
+    auto fail = [ error ]( const QString& reason )
+    {
+        if ( error )
+        {
+            *error = reason;
+        }
+        return false;
+    };
+    auto* queue = Calamares::JobQueue::instance();
+    auto* storage = queue ? queue->globalStorage() : nullptr;
+    const bool executingDeferred
+        = storage && storage->value( "storageExecutingDeferredRaidDismantle" ).toString() == diskNode;
+    const bool executingRaid1Create = storage && storage->value( "storageExecutingDeferredRaid1Create" ).toBool();
+    if ( isDirty() && !executingDeferred && !executingRaid1Create )
+    {
+        return fail( QStringLiteral( "Discard pending partition changes before dismantling RAID." ) );
+    }
+    if ( !queue || !storage || ( queue->isRunning() && !executingDeferred && !executingRaid1Create ) )
+    {
+        return fail( QStringLiteral( "The storage state is busy or unavailable." ) );
+    }
+
+    QVariantMap selected;
+    if ( executingDeferred )
+    {
+        selected = storage->value( "storageDeferredRaidDismantle" ).toMap();
+        if ( selected.value( "diskNode" ).toString() != diskNode )
+        {
+            return fail( QStringLiteral( "The deferred RAID target does not match the confirmed disk." ) );
+        }
+    }
+    const QVariantList snapshot
+        = executingDeferred ? QVariantList() : storage->value( "storageRaidSnapshot" ).toList();
+    for ( const QVariant& entry : snapshot )
+    {
+        const QVariantMap array = entry.toMap();
+        if ( !array.value( "supportedNativeRaid1" ).toBool() )
+        {
+            continue;
+        }
+        for ( const QString& member : array.value( "members" ).toStringList() )
+        {
+            if ( physicalDiskForRaidMember( member ) == diskNode )
+            {
+                if ( !selected.isEmpty() )
+                {
+                    return fail( QStringLiteral( "The selected disk belongs to more than one RAID array." ) );
+                }
+                selected = array;
+                break;
+            }
+        }
+    }
+    if ( selected.isEmpty() )
+    {
+        QString imsmReason;
+        selected = PartitionRaid::singleDiskImsmReleasePlan( snapshot, diskNode, &imsmReason );
+        if ( selected.isEmpty() )
+        {
+            return fail( QStringLiteral( "The selected disk is not a supported RAID release target. " ) + imsmReason );
+        }
+    }
+
+    const QString node = selected.value( "devicePath" ).toString();
+    if ( queue->globalStorage()->value( "storageInstallerCreatedRaid" ).toString() == node )
+    {
+        queue->globalStorage()->remove( "storageInstallerCreatedRaid" );
+    }
+    QVariantMap plan = selected.value( "imsmSingleDiskRelease" ).toBool() ? selected : QVariantMap {};
+    const bool imsmRelease = selected.value( "imsmSingleDiskRelease" ).toBool();
+    plan.insert( "devicePath", node );
+    plan.insert( "uuid", selected.value( "uuid" ) );
+    const QStringList members = selected.value( "members" ).toStringList();
+    QVariantMap identities = selected.value( "memberIdentities" ).toMap();
+    for ( const QString& member : members )
+    {
+        if ( !identities.contains( member ) )
+        {
+            const QString identity = PartitionStorage::stableIdentityForNode( member );
+            if ( identity.isEmpty() )
+            {
+                return fail( QStringLiteral( "A RAID member has no stable identity: " ) + member );
+            }
+            identities.insert( member, identity );
+        }
+    }
+    plan.insert( "members", members );
+    plan.insert( "memberIdentities", identities );
+    QString reason;
+    if ( imsmRelease )
+    {
+        const QString identity = PartitionStorage::stableIdentityForNode( diskNode );
+        if ( identity.isEmpty() || !PartitionStorage::validateWholeDiskErase( diskNode, &reason ) )
+        {
+            return fail( reason.isEmpty() ? QStringLiteral( "The selected IMSM member has no stable identity." ) : reason );
+        }
+        if ( executingDeferred )
+        {
+            if ( selected.value( "diskIdentity" ).toString() != identity )
+            {
+                return fail( QStringLiteral( "The selected IMSM member identity changed before installation." ) );
+            }
+            const QVariantList current = currentSoftwareRaidSnapshot( &reason );
+            const QVariantMap actual = PartitionRaid::singleDiskImsmReleasePlan( current, diskNode, &reason );
+            if ( actual.isEmpty()
+                 || actual.value( "stopNodes" ).toStringList() != selected.value( "stopNodes" ).toStringList() )
+            {
+                return fail( reason.isEmpty() ? QStringLiteral( "The IMSM topology changed before installation." ) : reason );
+            }
+        }
+        else
+        {
+            plan.insert( "diskIdentity", identity );
+        }
+    }
+    else if ( !PartitionStorage::validateRaidState( plan, &reason )
+              || !PartitionStorage::verifyUnused( { node }, &reason ) )
+    {
+        return fail( reason );
+    }
+
+    if ( deferUntilInstall )
+    {
+        plan.insert( "diskNode", diskNode );
+        storage->insert( "storageDeferredRaidDismantle", plan );
+        storage->insert( "storageDeferredRaidDismantleDisk", diskNode );
+        storage->remove( "storageDeferredRaidDismantledDisk" );
+        if ( arrayNode )
+        {
+            *arrayNode = node;
+        }
+        return true;
+    }
+
+    const QStringList stopNodes = imsmRelease ? plan.value( "stopNodes" ).toStringList() : QStringList { node };
+    for ( const QString& stopNode : stopNodes )
+    {
+        const auto stopped
+            = Calamares::System::runCommand( { "mdadm", "--stop", stopNode }, std::chrono::seconds( 15 ) );
+        if ( stopped.getExitCode() != 0 )
+        {
+            return fail( QStringLiteral( "Could not stop %1: %2" ).arg( stopNode, stopped.getOutput().trimmed() ) );
+        }
+        Calamares::Partition::sync();
+    }
+    for ( const QString& member : members )
+    {
+        if ( PartitionStorage::stableIdentityForNode( member ) != identities.value( member ).toString()
+             || !PartitionStorage::verifyUnused( { member }, &reason ) )
+        {
+            return fail( QStringLiteral( "RAID was stopped, but a member could not be revalidated: %1. %2" )
+                             .arg( member, reason ) );
+        }
+        const auto cleared = Calamares::System::runCommand(
+            { "mdadm", "--zero-superblock", member }, std::chrono::seconds( 15 ) );
+        if ( cleared.getExitCode() != 0 )
+        {
+            return fail( QStringLiteral( "RAID was stopped, but metadata could not be cleared on %1: %2" )
+                             .arg( member, cleared.getOutput().trimmed() ) );
+        }
+    }
+    Calamares::Partition::sync();
+    if ( arrayNode )
+    {
+        *arrayNode = node;
+    }
+    return true;
+}
+
+bool
+PartitionCoreModule::createRaid1ForDisks( const QStringList& requestedDisks,
+                                          QString* arrayNode,
+                                          QString* error,
+                                          bool deferUntilInstall )
+{
+    auto fail = [ error ]( const QString& reason )
+    {
+        if ( error )
+        {
+            *error = reason;
+        }
+        return false;
+    };
+    QStringList disks = requestedDisks;
+    disks.removeDuplicates();
+    if ( disks.size() != 2 )
+    {
+        return fail( QStringLiteral( "RAID1 creation requires exactly two different physical disks." ) );
+    }
+    auto* queue = Calamares::JobQueue::instance();
+    auto* storage = queue ? queue->globalStorage() : nullptr;
+    const bool executingDeferred = storage && storage->value( "storageExecutingDeferredRaid1Create" ).toBool();
+    if ( isDirty() && !executingDeferred )
+    {
+        return fail( QStringLiteral( "Discard pending partition changes before creating RAID1." ) );
+    }
+    if ( !queue || !storage || ( queue->isRunning() && !executingDeferred ) )
+    {
+        return fail( QStringLiteral( "The storage state is busy or unavailable." ) );
+    }
+
+    QVariantMap identities;
+    qint64 smallestCapacity = std::numeric_limits< qint64 >::max();
+    for ( const QString& disk : std::as_const( disks ) )
+    {
+        const QModelIndex index = deviceModel()->indexForDeviceNode( disk );
+        Device* device = index.isValid() ? deviceModel()->deviceForIndex( index ) : nullptr;
+        QString reason;
+        if ( !device || device->type() != Device::Type::Disk_Device
+             || !PartitionStorage::validatePlannedDevice( disk, &reason ) )
+        {
+            return fail( reason.isEmpty() ? QStringLiteral( "A selected RAID1 member is not a verified physical disk: " ) + disk
+                                          : reason );
+        }
+        const QString identity = PartitionStorage::stableIdentity( device );
+        if ( identity.isEmpty() || identities.values().contains( identity ) )
+        {
+            return fail( QStringLiteral( "The two RAID1 member disks do not have distinct stable identities." ) );
+        }
+        identities.insert( disk, identity );
+        smallestCapacity = qMin( smallestCapacity, device->capacity() );
+    }
+    const qint64 bootReserve = PartUtils::isEfiSystem() ? 513LL * 1024 * 1024 : 9LL * 1024 * 1024;
+    const qint64 required = Calamares::GiBtoBytes( queue->globalStorage()->value( "requiredStorageGiB" ).toDouble() );
+    if ( smallestCapacity <= bootReserve || smallestCapacity - bootReserve < required )
+    {
+        return fail( QStringLiteral( "The smaller selected disk is too small for the boot partitions and required installation size." ) );
+    }
+
+    const QVariantList snapshot = storage->value( "storageRaidSnapshot" ).toList();
+    for ( const QVariant& entry : snapshot )
+    {
+        const QVariantMap array = entry.toMap();
+        bool touched = false;
+        for ( const QString& member : array.value( "members" ).toStringList() )
+        {
+            touched = touched || disks.contains( physicalDiskForRaidMember( member ) );
+        }
+        if ( touched && !array.value( "supportedNativeRaid1" ).toBool() )
+        {
+            return fail( QStringLiteral( "A selected disk belongs to a RAID array that cannot be safely dismantled." ) );
+        }
+    }
+    if ( deferUntilInstall )
+    {
+        QVariantMap plan;
+        plan.insert( "disks", disks );
+        plan.insert( "diskIdentities", identities );
+        plan.insert( "filesystem", storage->value( "storageDeferredRaid1FilesystemChoice" ).toString() );
+        if ( plan.value( "filesystem" ).toString().isEmpty() )
+        {
+            plan.insert( "filesystem", QStringLiteral( "ext4" ) );
+        }
+        const auto partitionPath = []( const QString& disk, int number )
+        {
+            return disk + ( !disk.isEmpty() && disk.back().isDigit() ? QStringLiteral( "p" ) : QString() )
+                + QString::number( number );
+        };
+        QVariantMap efiPartitions;
+        QStringList efiDirectories;
+        if ( PartUtils::isEfiSystem() )
+        {
+            efiDirectories = { QStringLiteral( "/boot/efi" ), QStringLiteral( "/boot/efi2" ) };
+            efiPartitions.insert( efiDirectories.at( 0 ), partitionPath( disks.at( 0 ), 1 ) );
+            efiPartitions.insert( efiDirectories.at( 1 ), partitionPath( disks.at( 1 ), 1 ) );
+        }
+        plan.insert( "efiPartitions", efiPartitions );
+        plan.insert( "efiDirectories", efiDirectories );
+        plan.insert( "biosTargets", PartUtils::isEfiSystem() ? QStringList() : disks );
+        storage->insert( "storageDeferredRaid1Create", plan );
+        storage->remove( "storageDeferredRaidDismantle" );
+        storage->remove( "storageDeferredRaidDismantleDisk" );
+        storage->remove( "storageDeferredRaid1CreatedNode" );
+        if ( arrayNode ) { arrayNode->clear(); }
+        return true;
+    }
+
+    // Stop each complete RAID1 touched by either selected disk once. This also
+    // clears the old member metadata before new partition tables are written.
+    QSet< QString > releasedArrays;
+    for ( const QVariant& entry : snapshot )
+    {
+        const QVariantMap array = entry.toMap();
+        QString selectedDisk;
+        for ( const QString& member : array.value( "members" ).toStringList() )
+        {
+            const QString disk = physicalDiskForRaidMember( member );
+            if ( disks.contains( disk ) )
+            {
+                selectedDisk = disk;
+                break;
+            }
+        }
+        if ( selectedDisk.isEmpty() )
+        {
+            continue;
+        }
+        if ( !array.value( "supportedNativeRaid1" ).toBool() )
+        {
+            return fail( QStringLiteral( "A selected disk belongs to a RAID array that cannot be safely dismantled." ) );
+        }
+        const QString oldArray = array.value( "devicePath" ).toString();
+        if ( releasedArrays.contains( oldArray ) )
+        {
+            continue;
+        }
+        QString released;
+        QString reason;
+        if ( !dismantleRaidForDisk( selectedDisk, &released, &reason ) )
+        {
+            return fail( reason );
+        }
+        releasedArrays.insert( released );
+    }
+
+    auto run = [ &fail ]( const QStringList& command, const QString& description )
+    {
+        const auto result = Calamares::System::runCommand( command, std::chrono::seconds( 30 ) );
+        if ( result.getExitCode() != 0 )
+        {
+            return fail( description + QStringLiteral( ": " ) + result.getOutput().trimmed() );
+        }
+        return true;
+    };
+    const auto partitionPath = []( const QString& disk, int number )
+    {
+        return disk + ( !disk.isEmpty() && disk.back().isDigit() ? QStringLiteral( "p" ) : QString() )
+            + QString::number( number );
+    };
+
+    QStringList raidMembers;
+    QStringList espPartitions;
+    for ( const QString& disk : std::as_const( disks ) )
+    {
+        if ( PartitionStorage::stableIdentityForNode( disk ) != identities.value( disk ).toString() )
+        {
+            return fail( QStringLiteral( "A selected RAID1 disk changed before partitioning: " ) + disk );
+        }
+        QString reason;
+        if ( !PartitionStorage::verifyUnused( { disk }, &reason ) )
+        {
+            return fail( reason );
+        }
+        if ( !run( { QStringLiteral( "wipefs" ), QStringLiteral( "--all" ), disk },
+                   QStringLiteral( "Could not clear old signatures on " ) + disk ) )
+        {
+            return false;
+        }
+        QStringList parted { QStringLiteral( "parted" ), QStringLiteral( "--script" ), QStringLiteral( "--align" ),
+                             QStringLiteral( "optimal" ), disk, QStringLiteral( "mklabel" ), QStringLiteral( "gpt" ) };
+        if ( PartUtils::isEfiSystem() )
+        {
+            parted << QStringLiteral( "mkpart" ) << QStringLiteral( "ESP" ) << QStringLiteral( "fat32" )
+                   << QStringLiteral( "1MiB" ) << QStringLiteral( "513MiB" ) << QStringLiteral( "set" )
+                   << QStringLiteral( "1" ) << QStringLiteral( "esp" ) << QStringLiteral( "on" )
+                   << QStringLiteral( "mkpart" ) << QStringLiteral( "RAID1" ) << QStringLiteral( "513MiB" )
+                   << QStringLiteral( "100%" ) << QStringLiteral( "set" ) << QStringLiteral( "2" )
+                   << QStringLiteral( "raid" ) << QStringLiteral( "on" );
+            espPartitions.append( partitionPath( disk, 1 ) );
+            raidMembers.append( partitionPath( disk, 2 ) );
+        }
+        else
+        {
+            parted << QStringLiteral( "mkpart" ) << QStringLiteral( "BIOS-BOOT" ) << QStringLiteral( "1MiB" )
+                   << QStringLiteral( "9MiB" ) << QStringLiteral( "set" ) << QStringLiteral( "1" )
+                   << QStringLiteral( "bios_grub" ) << QStringLiteral( "on" ) << QStringLiteral( "mkpart" )
+                   << QStringLiteral( "RAID1" ) << QStringLiteral( "9MiB" ) << QStringLiteral( "100%" )
+                   << QStringLiteral( "set" ) << QStringLiteral( "2" ) << QStringLiteral( "raid" )
+                   << QStringLiteral( "on" );
+            raidMembers.append( partitionPath( disk, 2 ) );
+        }
+        if ( !run( parted, QStringLiteral( "Could not create the RAID1 boot layout on " ) + disk ) )
+        {
+            return false;
+        }
+    }
+    if ( !run( { QStringLiteral( "udevadm" ), QStringLiteral( "settle" ), QStringLiteral( "--timeout=15" ) },
+               QStringLiteral( "udev did not finish creating RAID member devices" ) ) )
+    {
+        return false;
+    }
+    for ( int attempt = 0; attempt < 100; ++attempt )
+    {
+        bool ready = true;
+        for ( const QString& member : std::as_const( raidMembers ) )
+        {
+            ready = ready && QFileInfo::exists( member );
+        }
+        for ( const QString& esp : std::as_const( espPartitions ) )
+        {
+            ready = ready && QFileInfo::exists( esp );
+        }
+        if ( ready )
+        {
+            break;
+        }
+        QThread::msleep( 100 );
+    }
+    for ( const QString& member : std::as_const( raidMembers ) )
+    {
+        if ( !QFileInfo::exists( member )
+             || !run( { QStringLiteral( "wipefs" ), QStringLiteral( "--all" ), member },
+                      QStringLiteral( "Could not prepare RAID member " ) + member ) )
+        {
+            return false;
+        }
+    }
+    for ( const QString& esp : std::as_const( espPartitions ) )
+    {
+        if ( !QFileInfo::exists( esp )
+             || !run( { QStringLiteral( "mkfs.fat" ), QStringLiteral( "-F" ), QStringLiteral( "32" ), esp },
+                      QStringLiteral( "Could not format EFI System Partition " ) + esp ) )
+        {
+            return false;
+        }
+    }
+
+    QString node;
+    for ( int number = 127; number >= 0; --number )
+    {
+        const QString candidate = QStringLiteral( "/dev/md" ) + QString::number( number );
+        if ( !QFileInfo::exists( candidate ) && !QFileInfo::exists( QStringLiteral( "/sys/class/block/md" ) + QString::number( number ) ) )
+        {
+            node = candidate;
+            break;
+        }
+    }
+    if ( node.isEmpty() )
+    {
+        return fail( QStringLiteral( "No unused software RAID device name is available." ) );
+    }
+    if ( !run( { QStringLiteral( "mdadm" ), QStringLiteral( "--create" ), node, QStringLiteral( "--run" ),
+                QStringLiteral( "--force" ), QStringLiteral( "--assume-clean" ), QStringLiteral( "--metadata=1.2" ),
+                QStringLiteral( "--level=1" ), QStringLiteral( "--raid-devices=2" ),
+                raidMembers.at( 0 ), raidMembers.at( 1 ) },
+               QStringLiteral( "Could not create RAID1" ) ) )
+    {
+        return false;
+    }
+    Calamares::Partition::sync();
+    if ( !run( { QStringLiteral( "udevadm" ), QStringLiteral( "settle" ), QStringLiteral( "--timeout=15" ) },
+               QStringLiteral( "udev did not finish creating the RAID1 device" ) ) )
+    {
+        return false;
+    }
+    if ( !QFileInfo::exists( node ) )
+    {
+        return fail( QStringLiteral( "RAID1 was created, but its device node did not appear: " ) + node );
+    }
+    if ( arrayNode )
+    {
+        *arrayNode = node;
+    }
+    storage->insert( "storageInstallerCreatedRaid", node );
+    return true;
+}
+
 Calamares::JobList
 PartitionCoreModule::jobs( const Config* config ) const
 {
     Calamares::JobList lst;
     QList< Device* > devices;
     QString planError;
-    const QVariantMap raidPlan = makeRaidInstallPlan( this, planError );
     auto* storage = Calamares::JobQueue::instance()->globalStorage();
+    const QVariantMap deferredRaid1Create = storage->value( "storageDeferredRaid1Create" ).toMap();
+    const QVariantMap raidPlan = deferredRaid1Create.isEmpty() ? makeRaidInstallPlan( this, planError ) : QVariantMap();
     if ( !raidPlan.isEmpty() )
     {
         const QString rootNode = raidPlan.value( "devicePath" ).toString();
@@ -1083,6 +1818,46 @@ PartitionCoreModule::jobs( const Config* config ) const
     Calamares::job_ptr automountControl( new AutoMountManagementJob( true /* disable automount */ ) );
     lst << automountControl;
     lst << Calamares::job_ptr( new ClearTempMountsJob() );
+
+    if ( !deferredRaid1Create.isEmpty() )
+    {
+        if ( config->installChoice() != Config::Erase || deferredRaid1Create.value( "disks" ).toStringList().size() != 2 )
+        {
+            lst << Calamares::job_ptr(
+                new StoragePlanFailure( QStringLiteral( "A deferred RAID1 creation requires two-disk erase mode." ) ) );
+            return lst;
+        }
+        lst << Calamares::job_ptr(
+            new DeferredRaid1CreateJob( const_cast< PartitionCoreModule* >( this ), deferredRaid1Create ) );
+    }
+
+    const QVariantMap deferredRaidDismantle = storage->value( "storageDeferredRaidDismantle" ).toMap();
+    if ( !deferredRaidDismantle.isEmpty() )
+    {
+        const QString diskNode = deferredRaidDismantle.value( "diskNode" ).toString();
+        if ( config->installChoice() != Config::Erase || diskNode.isEmpty() )
+        {
+            lst << Calamares::job_ptr(
+                new StoragePlanFailure( QStringLiteral( "A deferred RAID dismantle requires single-disk erase mode." ) ) );
+            return lst;
+        }
+        if ( deferredRaidDismantle.value( "imsmSingleDiskRelease" ).toBool() )
+        {
+            const QString releaseNode = deferredRaidDismantle.value( "releaseNode" ).toString();
+            const QStringList stopNodes = deferredRaidDismantle.value( "stopNodes" ).toStringList();
+            if ( releaseNode.isEmpty() || stopNodes.size() != 2 || stopNodes.constFirst() != releaseNode )
+            {
+                lst << Calamares::job_ptr(
+                    new StoragePlanFailure( QStringLiteral( "The deferred IMSM release plan is incomplete." ) ) );
+                return lst;
+            }
+            auto* releaseJob = new ClearMountsJob( releaseNode );
+            releaseJob->setImsmReleasePlan( deferredRaidDismantle );
+            lst << Calamares::job_ptr( releaseJob );
+        }
+        lst << Calamares::job_ptr(
+            new DeferredRaidDismantleJob( const_cast< PartitionCoreModule* >( this ), diskNode ) );
+    }
 
 #ifdef DEBUG_PARTITION_SKIP
     cWarning() << "Partitioning actions are skipped.";
@@ -1130,7 +1905,9 @@ PartitionCoreModule::jobs( const Config* config ) const
 bool
 PartitionCoreModule::hasRootMountPoint() const
 {
-    return m_hasRootMountPoint;
+    auto* queue = Calamares::JobQueue::instance();
+    auto* storage = queue ? queue->globalStorage() : nullptr;
+    return m_hasRootMountPoint || ( storage && !storage->value( "storageDeferredRaid1Create" ).toMap().isEmpty() );
 }
 
 QList< Partition* >

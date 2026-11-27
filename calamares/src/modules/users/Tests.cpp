@@ -45,6 +45,7 @@ private Q_SLOTS:
     void testHostActions_data();
     void testHostActions();
     void testHostActions2();
+    void testLockedRandomHostname();
     void testHostSuggestions_data();
     void testHostSuggestions();
 
@@ -291,6 +292,27 @@ UserTests::testHostActions2()
     c.setConfigurationMap( legacy );
     QCOMPARE( c.hostnameAction(), HostNameAction::SystemdHostname );
     QCOMPARE( c.writeEtcHosts(), false );
+}
+
+void
+UserTests::testLockedRandomHostname()
+{
+    QVariantMap hostnameSettings;
+    hostnameSettings.insert( "location", "EtcFile" );
+    hostnameSettings.insert( "editable", false );
+
+    QVariantMap configuration;
+    configuration.insert( "hostname", hostnameSettings );
+
+    Config c;
+    c.setConfigurationMap( configuration );
+
+    QVERIFY( !c.hostnameEditable() );
+    QVERIFY( QRegularExpression( QStringLiteral( "^gg-[a-z0-9]{16}$" ) ).match( c.hostname() ).hasMatch() );
+
+    const QString generatedHostname = c.hostname();
+    c.setHostName( QStringLiteral( "user-selected-name" ) );
+    QCOMPARE( c.hostname(), generatedHostname );
 }
 
 void

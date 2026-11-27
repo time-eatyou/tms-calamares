@@ -10,6 +10,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
+#include <QVariantMap>
 
 namespace PartitionRaid
 {
@@ -51,6 +52,17 @@ QVariantList toVariantList( const QList< ArrayInfo >& arrays );
 
 bool isReadOnlyAssemblyCandidate( const ArrayInfo& array, QString* reason = nullptr );
 bool isSnapshotMember( const QVariantList& snapshot, const QString& devicePath );
+
+/** @brief Build the only supported IMSM teardown plan.
+ *
+ * Accepts one physical disk which is the sole visible member of one degraded
+ * external RAID1 volume and its inactive IMSM container. The returned stop
+ * order is the volume followed by the container. All other IMSM layouts are
+ * rejected.
+ */
+QVariantMap singleDiskImsmReleasePlan( const QVariantList& snapshot,
+                                       const QString& diskNode,
+                                       QString* reason = nullptr );
 
 QString stateName( ArrayState state );
 

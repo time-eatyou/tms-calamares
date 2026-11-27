@@ -5,6 +5,7 @@
 
 #include "RaidProbe.h"
 
+#include <QFileInfo>
 #include <QRegularExpression>
 #include <QSet>
 #include <QVariant>
@@ -485,6 +486,102 @@ isSnapshotMember( const QVariantList& snapshot, const QString& devicePath )
         }
     }
     return false;
+}
+
+QVariantMap
+singleDiskImsmReleasePlan( const QVariantList& snapshot, const QString& diskNode, QString* reason )
+{
+    const auto fail = [ reason ]( const QString& message )
+    {
+        if ( reason )
+        {
+            *reason = message;
+        }
+        return QVariantMap {};
+    };
+    if ( !diskNode.startsWith( QStringLiteral( "/dev/" ) ) || diskNode.startsWith( QStringLiteral( "/dev/md" ) )
+         || diskNode.startsWith( QStringLiteral( "/dev/dm-" ) )
+         || diskNode.startsWith( QStringLiteral( "/dev/loop" ) ) )
+    {
+        return fail( QStringLiteral( "The IMSM release target is not a physical disk." ) );
+    }
+
+    QVariantMap container;
+    QVariantMap volume;
+    int touchedKernelArrays = 0;
+    for ( const QVariant& entry : snapshot )
+    {
+        const QVariantMap array = entry.toMap();
+        if ( !array.value( QStringLiteral( "members" ) ).toStringList().contains( diskNode ) )
+        {
+            continue;
+        }
+        const QString path = array.value( QStringLiteral( "devicePath" ) ).toString();
+        // mdadm emits metadata-only IMSM records without a kernel device path.
+        // They supplement /proc/mdstat but must not be treated as extra arrays.
+        static const QRegularExpression kernelMd( QStringLiteral( R"(^/dev/md\d+$)" ) );
+        if ( !kernelMd.match( path ).hasMatch() )
+        {
+            continue;
+        }
+        ++touchedKernelArrays;
+        const QStringList members = array.value( QStringLiteral( "members" ) ).toStringList();
+        if ( members != QStringList { diskNode } || array.value( QStringLiteral( "identityConflict" ) ).toBool() )
+        {
+            return fail( QStringLiteral( "The IMSM array does not have exactly one verified visible member." ) );
+        }
+        const QString metadata = array.value( QStringLiteral( "metadata" ) ).toString();
+        if ( metadata == QStringLiteral( "external:imsm" )
+             && array.value( QStringLiteral( "state" ) ).toString() == QStringLiteral( "inactive" )
+             && array.value( QStringLiteral( "level" ) ).toString().isEmpty() )
+        {
+            if ( !container.isEmpty() )
+            {
+                return fail( QStringLiteral( "More than one IMSM container uses the selected disk." ) );
+            }
+            container = array;
+        }
+        else if ( array.value( QStringLiteral( "level" ) ).toString() == QStringLiteral( "raid1" )
+                  && array.value( QStringLiteral( "state" ) ).toString() == QStringLiteral( "degraded" )
+                  && array.value( QStringLiteral( "activeDevices" ) ).toInt() == 1
+                  && array.value( QStringLiteral( "expectedDevices" ) ).toInt() == 2 )
+        {
+            if ( !volume.isEmpty() )
+            {
+                return fail( QStringLiteral( "More than one IMSM volume uses the selected disk." ) );
+            }
+            volume = array;
+        }
+        else
+        {
+            return fail( QStringLiteral( "The selected disk belongs to an unsupported IMSM layout." ) );
+        }
+    }
+    if ( touchedKernelArrays != 2 || container.isEmpty() || volume.isEmpty() )
+    {
+        return fail( QStringLiteral( "A single degraded RAID1 volume and its inactive IMSM container are required." ) );
+    }
+
+    const QString containerNode = container.value( QStringLiteral( "devicePath" ) ).toString();
+    const QString containerName = QFileInfo( containerNode ).fileName();
+    const QString volumeMetadata = volume.value( QStringLiteral( "metadata" ) ).toString();
+    const QRegularExpression externalVolume(
+        QStringLiteral( R"(^external:/%1/\d+$)" ).arg( QRegularExpression::escape( containerName ) ) );
+    if ( !externalVolume.match( volumeMetadata ).hasMatch() )
+    {
+        return fail( QStringLiteral( "The external RAID1 volume does not reference the IMSM container." ) );
+    }
+
+    QVariantMap plan;
+    plan.insert( QStringLiteral( "imsmSingleDiskRelease" ), true );
+    plan.insert( QStringLiteral( "diskNode" ), diskNode );
+    plan.insert( QStringLiteral( "devicePath" ), volume.value( QStringLiteral( "devicePath" ) ) );
+    plan.insert( QStringLiteral( "releaseNode" ), volume.value( QStringLiteral( "devicePath" ) ) );
+    plan.insert( QStringLiteral( "containerNode" ), containerNode );
+    plan.insert( QStringLiteral( "stopNodes" ),
+                 QStringList { volume.value( QStringLiteral( "devicePath" ) ).toString(), containerNode } );
+    plan.insert( QStringLiteral( "members" ), QStringList { diskNode } );
+    return plan;
 }
 
 }  // namespace PartitionRaid

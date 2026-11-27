@@ -1,83 +1,409 @@
 #!/bin/bash
 
-# 函数：检查网络连接
-# 尝试ping Google DNS，-c 1 只发送一个包，-W 2 超时2秒
-has_internet() {
-    ping -c 1 -W 2 8.8.8.8 > /dev/null 2>&1
-    return $? # 返回ping的退出状态码 (0表示成功)
+# BBTTMS Live 安装器安全自更新与启动包装脚本。
+# 使用 main() 包裹完整脚本体，确保 bash 在执行期间先将全脚本读入内存，
+# 即使更新过程覆盖了磁盘上的 /usr/bin/calamares_polkit 也不会影响后续执行。
+
+UPDATER_TMP_DIR=""
+
+cleanup_updater_tmp() {
+    if [[ -n "${UPDATER_TMP_DIR:-}" && -d "$UPDATER_TMP_DIR" ]]; then
+        rm -rf "$UPDATER_TMP_DIR"
+    fi
 }
 
-echo "正在检查网络连接..."
+run_root() {
+    local sudo_cmd="${CALAMARES_SUDO-sudo}"
+    if [[ -n "$sudo_cmd" && "${EUID:-$(id -u)}" -ne 0 ]]; then
+        "$sudo_cmd" "$@"
+    else
+        "$@"
+    fi
+}
 
-NETWORK_STATUS="offline" # 初始状态为离线
+detect_bootmnt_label() {
+    local bootmnt="${CALAMARES_BOOTMNT:-/run/archiso/bootmnt}"
+    if [[ -n "${CALAMARES_BOOTMNT_LABEL:-}" ]]; then
+        printf '%s\n' "$CALAMARES_BOOTMNT_LABEL"
+        return 0
+    fi
+    local src=""
+    src=$(findmnt -nro SOURCE --mountpoint "$bootmnt" 2>/dev/null || findmnt -nro SOURCE "$bootmnt" 2>/dev/null || true)
+    if [[ -n "$src" ]]; then
+        local label=""
+        label=$(lsblk -dnro LABEL "$src" 2>/dev/null | head -n1 || true)
+        if [[ -z "$label" ]]; then
+            label=$(blkid -s LABEL -o value "$src" 2>/dev/null | head -n1 || true)
+        fi
+        printf '%s\n' "$label"
+    fi
+}
 
-if [[ -f /run/archiso/bootmnt/BBTTMS/recovery.sha512 ]]; then
-    NETWORK_STATUS="bundled"
-    echo "使用 Live 介质内配套的 Calamares 和发行版配置。"
-elif has_internet; then
-    NETWORK_STATUS="online"
-    echo "网络已连接。"
-else
-    echo "未检测到网络连接，将尝试等待最多30秒..."
-    for i in $(seq 1 30); do
-        echo "等待网络... ($i/30秒)"
-        if has_internet; then
-            NETWORK_STATUS="online"
-            echo "网络已连接。"
-            break # 成功连接，跳出循环
+extract_repo_server() {
+    local conf=$1
+    local repo=$2
+    awk -v target="[$repo]" '
+        /^[[:space:]]*\[/ {
+            in_section = ($0 == target)
+            next
+        }
+        in_section && /^[[:space:]]*Server[[:space:]]*=/ {
+            sub(/^[[:space:]]*Server[[:space:]]*=[[:space:]]*/, "", $0)
+            sub(/[[:space:]]*(#.*)?$/, "", $0)
+            print $0
+            exit
+        }
+    ' "$conf"
+}
+
+extract_depends_on() {
+    awk '
+        /^Depends On[[:space:]]*:/ {
+            in_deps = 1
+            sub(/^Depends On[[:space:]]*:[[:space:]]*/, "", $0)
+            print $0
+            next
+        }
+        in_deps && /^[[:space:]]+/ {
+            print $0
+            next
+        }
+        in_deps {
+            in_deps = 0
+        }
+    '
+}
+
+find_local_db_dirs() {
+    local db_local=$1
+    local pkg=$2
+    local d desc pkg_name
+    for d in "$db_local/${pkg}-"*; do
+        [[ -d "$d" ]] || continue
+        desc="$d/desc"
+        if [[ -f "$desc" ]]; then
+            pkg_name=$(awk '/^%NAME%$/ {getline; print; exit}' "$desc")
+            if [[ "$pkg_name" == "$pkg" ]]; then
+                printf '%s\n' "$d"
+            fi
+        fi
+    done
+}
+
+collect_pkg_files() {
+    local root_dir=$1
+    local db_dir=$2
+    local pkg=$3
+    local out_file=$4
+    local root_prefix="${root_dir%/}"
+    local rel
+    : > "$out_file"
+    while IFS= read -r path; do
+        if [[ -n "$root_prefix" ]]; then
+            rel="${path#"$root_prefix"/}"
+        else
+            rel="$path"
+        fi
+        rel="${rel#/}"
+        [[ -n "$rel" ]] || continue
+        if [[ ! -d "$root_dir/$rel" ]] && { [[ -e "$root_dir/$rel" ]] || [[ -L "$root_dir/$rel" ]]; }; then
+            printf '%s\n' "$rel" >> "$out_file"
+        fi
+    done < <(LC_ALL=C pacman --config "${CALAMARES_UPDATER_CONF:-/etc/calamares-updater.pacman.conf}" \
+        --root "$root_dir" --dbpath "$db_dir" -Qlq "$pkg" 2>/dev/null || true)
+}
+
+run_self_checks() {
+    local cal_bin="${CALAMARES_BIN:-/usr/bin/calamares}"
+    local part_so="${CALAMARES_PARTITION_SO:-/usr/lib/calamares/modules/partition/libcalamares_viewmodule_partition.so}"
+    local boot_py="${CALAMARES_BOOTLOADER_PY:-/usr/lib/calamares/modules/bootloader/main.py}"
+    local cfg_settings="${CALAMARES_CONFIG_SETTINGS:-/etc/calamares/settings.conf}"
+    local cfg_part="${CALAMARES_CONFIG_PARTITION:-/etc/calamares/modules/partition.conf}"
+    local tmp_pyc="$1"
+
+    local ldd_out=""
+    if ! ldd_out=$(LC_ALL=C ldd "$cal_bin" "$part_so" 2>&1); then
+        echo "自检失败：ldd 执行异常：$ldd_out" >&2
+        return 1
+    fi
+    if printf '%s\n' "$ldd_out" | grep -q "not found"; then
+        echo "自检失败：发现缺失动态库：" >&2
+        printf '%s\n' "$ldd_out" | grep "not found" >&2 || true
+        return 1
+    fi
+
+    if ! QT_QPA_PLATFORM=offscreen "$cal_bin" --version >/dev/null 2>&1; then
+        echo "自检失败：$cal_bin --version 无法正常运行。" >&2
+        return 1
+    fi
+
+    if ! python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+        "$boot_py" "$tmp_pyc" >/dev/null 2>&1; then
+        echo "自检失败：$boot_py 语法校验未通过。" >&2
+        return 1
+    fi
+
+    if [[ ! -s "$cfg_settings" || ! -s "$cfg_part" ]]; then
+        echo "自检失败：Calamares 核心配置文件缺失或为空。" >&2
+        return 1
+    fi
+
+    return 0
+}
+
+rollback_packages() {
+    local root_dir=$1
+    local db_dir=$2
+    local tmp_dir=$3
+    shift 3
+    local pkgs=("$@")
+    local pkg post_list rel d
+
+    for pkg in "${pkgs[@]}"; do
+        post_list="$tmp_dir/post-${pkg}.list"
+        collect_pkg_files "$root_dir" "$db_dir" "$pkg" "$post_list"
+        while IFS= read -r rel; do
+            [[ -n "$rel" ]] || continue
+            if ! grep -Fxq "$rel" "$tmp_dir/pre-all.list"; then
+                run_root rm -f "$root_dir/$rel" || true
+            fi
+        done < "$post_list"
+
+        while IFS= read -r d; do
+            [[ -n "$d" ]] && run_root rm -rf "$d" || true
+        done < <(find_local_db_dirs "$db_dir/local" "$pkg")
+    done
+
+    if [[ -s "$tmp_dir/backup-files.tar" ]]; then
+        run_root tar -xpf "$tmp_dir/backup-files.tar" -C "$root_dir"
+    fi
+
+    if [[ -d "$tmp_dir/backup-local-db" ]]; then
+        for d in "$tmp_dir/backup-local-db/"*; do
+            [[ -d "$d" ]] || continue
+            run_root cp -a "$d" "$db_dir/local/"
+        done
+    fi
+}
+
+perform_safe_update() {
+    local updater_conf="${CALAMARES_UPDATER_CONF:-/etc/calamares-updater.pacman.conf}"
+    local updater_repo="${CALAMARES_UPDATER_REPO:-bbttms-live}"
+    local timeout_max="${CALAMARES_UPDATER_TIMEOUT_MAX:-8}"
+    local proc_cmdline="${CALAMARES_PROC_CMDLINE:-/proc/cmdline}"
+    local root_dir="${CALAMARES_ROOT_DIR:-/}"
+    local db_dir="${CALAMARES_PACMAN_DB_DIR:-/var/lib/pacman}"
+
+    if grep -qw 'bbttms\.noupdate=1' "$proc_cmdline" 2>/dev/null; then
+        echo "检测到内核参数 bbttms.noupdate=1，跳过在线更新。"
+        return 0
+    fi
+
+    if [[ ! -r "$updater_conf" ]]; then
+        echo "未找到更新源配置文件 $updater_conf，跳过在线更新。"
+        return 0
+    fi
+
+    if ! command -v pacman >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+        echo "缺少 pacman 或 curl，跳过在线更新。"
+        return 0
+    fi
+
+    local server=""
+    server=$(extract_repo_server "$updater_conf" "$updater_repo")
+    if [[ -z "$server" ]]; then
+        echo "未能在 $updater_conf 中找到 [$updater_repo] 仓库地址，跳过在线更新。"
+        return 0
+    fi
+
+    local arch
+    arch=$(uname -m)
+    server="${server//\$arch/$arch}"
+    server="${server//\$repo/$updater_repo}"
+    local db_url="${server%/}/${updater_repo}.db"
+
+    echo "正在探测更新源：$db_url ..."
+    local reachable=0
+    local deadline=$((SECONDS + timeout_max))
+    while true; do
+        if curl -fsSI --connect-timeout 3 --max-time 5 "$db_url" >/dev/null 2>&1; then
+            reachable=1
+            break
+        fi
+        if (( SECONDS >= deadline )); then
+            break
         fi
         sleep 1
     done
 
-    if [ "$NETWORK_STATUS" == "offline" ]; then
-        echo "在30秒内未能检测到网络连接。"
+    if [[ "$reachable" -ne 1 ]]; then
+        echo "更新源在 ${timeout_max} 秒内不可达，保留 Live 内置版本启动。"
+        return 0
     fi
-fi
 
-# 如果网络在线，尝试更新 Calamares
-if [ "$NETWORK_STATUS" == "online" ]; then
-    echo "网络在线，尝试更新 Calamares..."
-    # 检查 pacman 是否存在，虽然在 Arch 系系统中通常都有
-    if command -v pacman &> /dev/null; then
-        sudo pacman -Sy --noconfirm
-        installed_version=$(pacman -Q calamares 2>/dev/null | awk '{print $2}')
-        repository_version=$(pacman -Si calamares 2>/dev/null | awk '/^版本/ {print $3; exit} /^Version/ {print $3; exit}')
-        if [ -z "$installed_version" ] || [ -z "$repository_version" ]; then
-            echo "无法比较 Calamares 版本，保留当前安装版本。"
-        elif [ "$(vercmp "$repository_version" "$installed_version")" -gt 0 ]; then
-            if sudo pacman -S --noconfirm calamares; then
-                echo "Calamares 已更新到 $repository_version。"
-            else
-                echo "Calamares 更新失败，保留当前版本 $installed_version。"
+    UPDATER_TMP_DIR=$(mktemp -d /tmp/calamares-updater.XXXXXX)
+    trap cleanup_updater_tmp EXIT
+    local tmp_db="$UPDATER_TMP_DIR/db"
+    local tmp_cache="$UPDATER_TMP_DIR/cache"
+    mkdir -p "$tmp_db/sync" "$tmp_cache" "$UPDATER_TMP_DIR/backup-local-db"
+    ln -s "$db_dir/local" "$tmp_db/local"
+
+    local pacman_common=(--config "$updater_conf" --root "$root_dir")
+    if [[ -n "${CALAMARES_PACMAN_LOG:-}" ]]; then
+        pacman_common+=(--logfile "$CALAMARES_PACMAN_LOG")
+    fi
+
+    if ! run_root pacman "${pacman_common[@]}" --dbpath "$tmp_db" --cachedir "$tmp_cache" -Sy --noconfirm >/dev/null 2>&1; then
+        echo "同步 [$updater_repo] 元数据失败，保留内置版本。"
+        return 0
+    fi
+
+    local installed_cal installed_cfg si_cal si_cfg repo_cal repo_cfg
+    installed_cal=$(LC_ALL=C pacman --config "$updater_conf" --root "$root_dir" --dbpath "$db_dir" -Q calamares 2>/dev/null | awk 'NR==1 {print $2}')
+    installed_cfg=$(LC_ALL=C pacman --config "$updater_conf" --root "$root_dir" --dbpath "$db_dir" -Q tms-calamares-config 2>/dev/null | awk 'NR==1 {print $2}')
+    si_cal=$(LC_ALL=C pacman "${pacman_common[@]}" --dbpath "$tmp_db" -Si "${updater_repo}/calamares" 2>/dev/null || true)
+    repo_cal=$(printf '%s\n' "$si_cal" | awk -F': *' '$1 ~ /^Version/ {print $2; exit}')
+    si_cfg=$(LC_ALL=C pacman "${pacman_common[@]}" --dbpath "$tmp_db" -Si "${updater_repo}/tms-calamares-config" 2>/dev/null || true)
+    repo_cfg=$(printf '%s\n' "$si_cfg" | awk -F': *' '$1 ~ /^Version/ {print $2; exit}')
+
+    local update_cal=0 update_cfg=0
+    if [[ -n "$installed_cal" && -n "$repo_cal" ]] && [[ "$(vercmp "$repo_cal" "$installed_cal")" -gt 0 ]]; then
+        update_cal=1
+    fi
+    if [[ -n "$installed_cfg" && -n "$repo_cfg" ]] && [[ "$(vercmp "$repo_cfg" "$installed_cfg")" -gt 0 ]]; then
+        update_cfg=1
+    fi
+
+    if [[ "$update_cfg" -eq 1 ]]; then
+        local effective_cal="$installed_cal"
+        [[ "$update_cal" -eq 1 ]] && effective_cal="$repo_cal"
+        local deps_tokens dep min_ver
+        deps_tokens=$(printf '%s\n' "$si_cfg" | extract_depends_on)
+        for dep in $deps_tokens; do
+            if [[ "$dep" =~ ^calamares\>\=(.+)$ ]]; then
+                min_ver="${BASH_REMATCH[1]}"
+                if [[ -z "$effective_cal" || "$(vercmp "$effective_cal" "$min_ver")" -lt 0 ]]; then
+                    echo "警告：tms-calamares-config ($repo_cfg) 需要 calamares>=$min_ver，当前可用版本为 ${effective_cal:-无}，跳过配置更新。"
+                    update_cfg=0
+                fi
+            elif [[ "$dep" =~ ^calamares\>(.+)$ ]]; then
+                min_ver="${BASH_REMATCH[1]}"
+                if [[ -z "$effective_cal" || "$(vercmp "$effective_cal" "$min_ver")" -le 0 ]]; then
+                    echo "警告：tms-calamares-config ($repo_cfg) 需要 calamares>$min_ver，当前可用版本为 ${effective_cal:-无}，跳过配置更新。"
+                    update_cfg=0
+                fi
+            elif [[ "$dep" =~ ^calamares=(.+)$ ]]; then
+                min_ver="${BASH_REMATCH[1]}"
+                if [[ -z "$effective_cal" || "$(vercmp "$effective_cal" "$min_ver")" -ne 0 ]]; then
+                    echo "警告：tms-calamares-config ($repo_cfg) 需要 calamares=$min_ver，当前可用版本为 ${effective_cal:-无}，跳过配置更新。"
+                    update_cfg=0
+                fi
             fi
-        else
-            echo "保留 Calamares $installed_version（仓库版本：$repository_version）。"
-        fi
-
-        if sudo pacman -S --noconfirm tms-calamares-config; then
-            echo "tms-calamares-config 更新成功或已是最新版本。"
-        else
-            echo "tms-calamares-config 更新失败。可能会使用旧版本启动。"
-        fi
-    else
-        echo "未找到 pacman 包管理器，无法更新 Calamares。"
+        done
     fi
-elif [[ "$NETWORK_STATUS" == "offline" ]]; then
-    echo "网络离线，跳过 Calamares 更新。"
-fi
 
-# 启动 Calamares
-echo "启动 Calamares 安装程序..."
+    local targets=()
+    local pkgs_to_update=()
+    if [[ "$update_cal" -eq 1 ]]; then
+        targets+=("${updater_repo}/calamares")
+        pkgs_to_update+=("calamares")
+    fi
+    if [[ "$update_cfg" -eq 1 ]]; then
+        targets+=("${updater_repo}/tms-calamares-config")
+        pkgs_to_update+=("tms-calamares-config")
+    fi
 
-# 原始的 Calamares 启动逻辑
-if [ $(which pkexec) ]; then
-    # 如果 pkexec 存在，通过 sudo 运行 calamares
-    # 注意：这里沿用您原脚本的写法，即检查 pkexec 但仍使用 sudo。
-    # 如果您希望通过 pkexec 提升权限，应改为 pkexec "/usr/bin/calamares" "$@" "-d"
-    sudo "/usr/bin/calamares" "$@" "-d"
-else
-    # 否则，直接运行 calamares
-    /usr/bin/calamares "$@" "-d"
-fi
+    if [[ "${#pkgs_to_update[@]}" -eq 0 ]]; then
+        echo "内置版本已是最新（calamares=${installed_cal:-未知}，tms-calamares-config=${installed_cfg:-未知}）。"
+        return 0
+    fi
 
-echo "Calamares 启动命令已执行。"
+    echo "准备更新软件包：${pkgs_to_update[*]} ..."
+    if ! run_root pacman "${pacman_common[@]}" --dbpath "$tmp_db" --cachedir "$tmp_cache" -Swdd --noconfirm "${targets[@]}"; then
+        echo "下载更新包失败，保留内置版本。"
+        return 0
+    fi
+
+    shopt -s nullglob
+    local pkg_files=("$tmp_cache"/*.pkg.tar.*)
+    shopt -u nullglob
+    if [[ "${#pkg_files[@]}" -eq 0 ]]; then
+        echo "未找到已下载的软件包归档，保留内置版本。"
+        return 0
+    fi
+
+    # 备份当前已安装文件与本地 pacman 数据库条目，以便在校验失败时原子回退。
+    : > "$UPDATER_TMP_DIR/pre-all.list"
+    local pkg d
+    for pkg in "${pkgs_to_update[@]}"; do
+        collect_pkg_files "$root_dir" "$db_dir" "$pkg" "$UPDATER_TMP_DIR/pre-${pkg}.list"
+        cat "$UPDATER_TMP_DIR/pre-${pkg}.list" >> "$UPDATER_TMP_DIR/pre-all.list"
+        while IFS= read -r d; do
+            [[ -n "$d" ]] && cp -a "$d" "$UPDATER_TMP_DIR/backup-local-db/"
+        done < <(find_local_db_dirs "$db_dir/local" "$pkg")
+    done
+
+    if [[ -s "$UPDATER_TMP_DIR/pre-all.list" ]]; then
+        if ! tar -cf "$UPDATER_TMP_DIR/backup-files.tar" -C "$root_dir" --no-recursion -T "$UPDATER_TMP_DIR/pre-all.list"; then
+            echo "备份内置文件失败，已取消在线更新。"
+            return 0
+        fi
+    fi
+
+    if ! run_root pacman "${pacman_common[@]}" --dbpath "$db_dir" -Udd --noconfirm "${pkg_files[@]}"; then
+        echo "在线更新安装失败，正在回退到内置版本..."
+        rollback_packages "$root_dir" "$db_dir" "$UPDATER_TMP_DIR" "${pkgs_to_update[@]}"
+        echo "在线更新校验未通过，已回退到内置版本。"
+        return 0
+    fi
+
+    if ! run_self_checks "$UPDATER_TMP_DIR/bootloader-check.pyc"; then
+        echo "正在回退到内置版本..."
+        rollback_packages "$root_dir" "$db_dir" "$UPDATER_TMP_DIR" "${pkgs_to_update[@]}"
+        echo "在线更新校验未通过，已回退到内置版本。"
+        return 0
+    fi
+
+    echo "在线更新并自检通过（已更新：${pkgs_to_update[*]}）。"
+    return 0
+}
+
+main() {
+    local autostart=0
+    local launch_args=()
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" == "--autostart" ]]; then
+            autostart=1
+        else
+            launch_args+=("$arg")
+        fi
+    done
+
+    local boot_label=""
+    boot_label=$(detect_bootmnt_label || true)
+    if [[ "$boot_label" == "BBTTMS-Recovery" ]]; then
+        if [[ "$autostart" -eq 1 ]]; then
+            echo "检测到从本机恢复分区 (BBTTMS-Recovery) 启动，跳过安装程序自动拉起。"
+            return 0
+        fi
+        echo "从本机恢复分区 (BBTTMS-Recovery) 手动启动，跳过在线更新。"
+    else
+        perform_safe_update || true
+    fi
+
+    if [[ "${CALAMARES_SKIP_LAUNCH:-0}" == "1" ]]; then
+        return 0
+    fi
+
+    echo "启动 Calamares 安装程序..."
+    local cal_bin="${CALAMARES_BIN:-/usr/bin/calamares}"
+    if command -v pkexec >/dev/null 2>&1 || [[ -n "${CALAMARES_SUDO-sudo}" ]]; then
+        run_root "$cal_bin" "${launch_args[@]}" "-d"
+    else
+        "$cal_bin" "${launch_args[@]}" "-d"
+    fi
+}
+
+main "$@"
+exit $?

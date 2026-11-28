@@ -1302,7 +1302,14 @@ menuentry '{RECOVERY_LABEL}' {{
                 raise RecoveryInstallError("GRUB did not include the verified Live recovery entry.")
 
             if write_nvram:
-                order, before = _efi_order(efibootmgr)
+                order, existing = _efi_order(efibootmgr)
+                stale = sorted(number for number, label in existing.items() if label == RECOVERY_LABEL)
+                for old_entry in stale:
+                    subprocess.run([efibootmgr, "--bootnum", old_entry, "--delete-bootnum"], check=False)
+                if stale:
+                    order, before = _efi_order(efibootmgr)
+                else:
+                    before = existing
                 result = subprocess.run(
                     [efibootmgr, "--create-only", "--disk", disk, "--part", esp_number,
                      "--label", RECOVERY_LABEL, "--loader", RECOVERY_EFI], capture_output=True, text=True)
@@ -1312,7 +1319,11 @@ menuentry '{RECOVERY_LABEL}' {{
                     entry = created[0]
                 if result.returncode or entry is None:
                     raise RecoveryInstallError("Could not create the UEFI maintenance entry. " + result.stderr.strip())
-                subprocess.run([efibootmgr, "--bootorder", f"{order},{entry}"], check=True)
+                remaining_order = [
+                    number for number in order.split(",")
+                    if number and number not in stale and number != entry
+                ]
+                subprocess.run([efibootmgr, "--bootorder", ",".join(remaining_order + [entry])], check=True)
             staged_cfg.replace(output)
     except Exception:
         if entry is not None:

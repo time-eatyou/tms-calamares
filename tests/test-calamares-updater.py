@@ -7,6 +7,8 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "calamares_polkit"
@@ -441,6 +443,32 @@ class CalamaresUpdaterTests(unittest.TestCase):
         self.assertIn("-Udd", logged)
         self.assertIn("test -s", logged)
         self.assertIn("rm -rf /tmp/calamares-updater.", logged)
+
+    def test_14_default_probe_timeout_is_30s(self):
+        self.assertIn("CALAMARES_UPDATER_TIMEOUT_MAX:-30", SCRIPT.read_text(encoding="utf-8"))
+
+    def test_15_delayed_repo_availability_retries_and_updates(self):
+        new_cfg = build_pkg(
+            self.build_dir, "tms-calamares-config", "2026.11-28",
+            {
+                "etc/calamares/settings.conf": b"updated: delayed-28\n",
+                "etc/calamares/modules/partition.conf": b"recoveryPartitionMiB: 5120\n",
+            },
+            depends=["calamares>=3.4.2-42"],
+        )
+
+        def publish_later():
+            time.sleep(2.2)
+            self.publish(new_cfg)
+
+        t = threading.Thread(target=publish_later, daemon=True)
+        t.start()
+        res = self.run_launcher("--autostart", timeout_max=8)
+        t.join(timeout=5)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("继续检测中", res.stdout)
+        self.assertEqual(self.pkg_version("tms-calamares-config"), "2026.11-28", res.stdout + res.stderr)
+        self.assertEqual(self.launch_log.read_text().strip(), "3.4.2-43 -d")
 
 
 if __name__ == "__main__":

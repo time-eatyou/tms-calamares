@@ -198,7 +198,7 @@ rollback_packages() {
 perform_safe_update() {
     local updater_conf="${CALAMARES_UPDATER_CONF:-/etc/calamares-updater.pacman.conf}"
     local updater_repo="${CALAMARES_UPDATER_REPO:-bbttms-live}"
-    local timeout_max="${CALAMARES_UPDATER_TIMEOUT_MAX:-8}"
+    local timeout_max="${CALAMARES_UPDATER_TIMEOUT_MAX:-30}"
     local proc_cmdline="${CALAMARES_PROC_CMDLINE:-/proc/cmdline}"
     local root_dir="${CALAMARES_ROOT_DIR:-/}"
     local db_dir="${CALAMARES_PACMAN_DB_DIR:-/var/lib/pacman}"
@@ -231,16 +231,31 @@ perform_safe_update() {
     server="${server//\$repo/$updater_repo}"
     local db_url="${server%/}/${updater_repo}.db"
 
-    echo "正在探测更新源：$db_url ..."
+    echo "正在探测更新源：$db_url（最多等待 ${timeout_max} 秒）..."
     local reachable=0
-    local deadline=$((SECONDS + timeout_max))
+    local start_ts=$SECONDS
+    local deadline=$((start_ts + timeout_max))
+    local last_notice=-5
     while true; do
-        if curl -fsSI --connect-timeout 3 --max-time 5 "$db_url" >/dev/null 2>&1; then
+        local remaining=$((deadline - SECONDS))
+        if (( remaining <= 0 )); then
+            break
+        fi
+        local req_max=$remaining
+        (( req_max > 3 )) && req_max=3
+        local conn_max=$remaining
+        (( conn_max > 2 )) && conn_max=2
+        if curl -fsSI --connect-timeout "$conn_max" --max-time "$req_max" "$db_url" >/dev/null 2>&1; then
             reachable=1
             break
         fi
         if (( SECONDS >= deadline )); then
             break
+        fi
+        local elapsed=$((SECONDS - start_ts))
+        if (( elapsed - last_notice >= 5 )); then
+            echo "更新源暂不可达，继续检测中（已等待 ${elapsed}/${timeout_max} 秒）..."
+            last_notice=$elapsed
         fi
         sleep 1
     done

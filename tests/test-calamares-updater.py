@@ -404,6 +404,44 @@ class CalamaresUpdaterTests(unittest.TestCase):
         self.assertFalse(xfconf_log.exists())
         self.assertFalse(self.launch_log.exists())
 
+    def test_13_backup_and_cleanup_invoke_run_root(self):
+        sudo_log = self.base / "sudo.log"
+        fake_sudo = self.base / "fake-sudo"
+        fake_sudo.write_text(
+            "#!/bin/bash\n"
+            f"printf '%s\\n' \"$*\" >> {str(sudo_log)!r}\n"
+            "exec \"$@\"\n"
+        )
+        fake_sudo.chmod(0o755)
+        cfg_pkg = build_pkg(
+            self.build_dir, "tms-calamares-config", "2026.11-28",
+            {
+                "etc/calamares/settings.conf": b"updated: 28\n",
+                "etc/calamares/modules/partition.conf": b"recoveryPartitionMiB: 5120\n",
+            },
+            depends=["calamares>=3.4.2-42"],
+        )
+        # Ensure installed settings.conf has 0600 permissions before backup & upgrade.
+        (self.root / "etc/calamares/settings.conf").chmod(0o600)
+        self.publish(cfg_pkg)
+        res = self.run_launcher(
+            "--autostart",
+            extra_env={
+                "CALAMARES_SUDO": str(fake_sudo),
+                "CALAMARES_FORCE_SUDO": "1",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.pkg_version("tms-calamares-config"), "2026.11-28", res.stdout + res.stderr)
+        logged = sudo_log.read_text()
+        self.assertIn("bash -c", logged)
+        self.assertIn("cp -a", logged)
+        self.assertIn("tar -cf", logged)
+        self.assertIn("pacman", logged)
+        self.assertIn("-Udd", logged)
+        self.assertIn("test -s", logged)
+        self.assertIn("rm -rf /tmp/calamares-updater.", logged)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

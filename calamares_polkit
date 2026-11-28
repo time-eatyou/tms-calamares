@@ -8,13 +8,13 @@ UPDATER_TMP_DIR=""
 
 cleanup_updater_tmp() {
     if [[ -n "${UPDATER_TMP_DIR:-}" && -d "$UPDATER_TMP_DIR" ]]; then
-        rm -rf "$UPDATER_TMP_DIR"
+        run_root rm -rf "$UPDATER_TMP_DIR" 2>/dev/null || rm -rf "$UPDATER_TMP_DIR" 2>/dev/null || true
     fi
 }
 
 run_root() {
     local sudo_cmd="${CALAMARES_SUDO-sudo}"
-    if [[ -n "$sudo_cmd" && "${EUID:-$(id -u)}" -ne 0 ]]; then
+    if [[ -n "$sudo_cmd" && ( "${EUID:-$(id -u)}" -ne 0 || "${CALAMARES_FORCE_SUDO:-0}" == "1" ) ]]; then
         "$sudo_cmd" "$@"
     else
         "$@"
@@ -96,21 +96,30 @@ collect_pkg_files() {
     local pkg=$3
     local out_file=$4
     local root_prefix="${root_dir%/}"
-    local rel
+    local tmp_ql=""
+    tmp_ql=$(mktemp "${out_file}.XXXXXX")
+    LC_ALL=C pacman --config "${CALAMARES_UPDATER_CONF:-/etc/calamares-updater.pacman.conf}" \
+        --root "$root_dir" --dbpath "$db_dir" -Qlq "$pkg" > "$tmp_ql" 2>/dev/null || true
     : > "$out_file"
-    while IFS= read -r path; do
-        if [[ -n "$root_prefix" ]]; then
-            rel="${path#"$root_prefix"/}"
-        else
-            rel="$path"
-        fi
-        rel="${rel#/}"
-        [[ -n "$rel" ]] || continue
-        if [[ ! -d "$root_dir/$rel" ]] && { [[ -e "$root_dir/$rel" ]] || [[ -L "$root_dir/$rel" ]]; }; then
-            printf '%s\n' "$rel" >> "$out_file"
-        fi
-    done < <(LC_ALL=C pacman --config "${CALAMARES_UPDATER_CONF:-/etc/calamares-updater.pacman.conf}" \
-        --root "$root_dir" --dbpath "$db_dir" -Qlq "$pkg" 2>/dev/null || true)
+    run_root bash -c '
+        root_dir=$1
+        root_prefix=$2
+        ql_file=$3
+        out_file=$4
+        while IFS= read -r path; do
+            if [[ -n "$root_prefix" ]]; then
+                rel="${path#"$root_prefix"/}"
+            else
+                rel="$path"
+            fi
+            rel="${rel#/}"
+            [[ -n "$rel" ]] || continue
+            if [[ ! -d "$root_dir/$rel" ]] && { [[ -e "$root_dir/$rel" ]] || [[ -L "$root_dir/$rel" ]]; }; then
+                printf "%s\n" "$rel" >> "$out_file"
+            fi
+        done < "$ql_file"
+    ' _ "$root_dir" "$root_prefix" "$tmp_ql" "$out_file"
+    rm -f "$tmp_ql"
 }
 
 run_self_checks() {
@@ -143,7 +152,7 @@ run_self_checks() {
         return 1
     fi
 
-    if [[ ! -s "$cfg_settings" || ! -s "$cfg_part" ]]; then
+    if ! run_root test -s "$cfg_settings" || ! run_root test -s "$cfg_part"; then
         echo "自检失败：Calamares 核心配置文件缺失或为空。" >&2
         return 1
     fi
@@ -339,12 +348,12 @@ perform_safe_update() {
         collect_pkg_files "$root_dir" "$db_dir" "$pkg" "$UPDATER_TMP_DIR/pre-${pkg}.list"
         cat "$UPDATER_TMP_DIR/pre-${pkg}.list" >> "$UPDATER_TMP_DIR/pre-all.list"
         while IFS= read -r d; do
-            [[ -n "$d" ]] && cp -a "$d" "$UPDATER_TMP_DIR/backup-local-db/"
+            [[ -n "$d" ]] && run_root cp -a "$d" "$UPDATER_TMP_DIR/backup-local-db/"
         done < <(find_local_db_dirs "$db_dir/local" "$pkg")
     done
 
     if [[ -s "$UPDATER_TMP_DIR/pre-all.list" ]]; then
-        if ! tar -cf "$UPDATER_TMP_DIR/backup-files.tar" -C "$root_dir" --no-recursion -T "$UPDATER_TMP_DIR/pre-all.list"; then
+        if ! run_root tar -cf "$UPDATER_TMP_DIR/backup-files.tar" -C "$root_dir" --no-recursion -T "$UPDATER_TMP_DIR/pre-all.list"; then
             echo "备份内置文件失败，已取消在线更新。"
             return 0
         fi

@@ -368,6 +368,19 @@ perform_safe_update() {
     return 0
 }
 
+disable_live_thunar_volman() {
+    local xfconf_cmd="${CALAMARES_XFCONF_QUERY:-xfconf-query}"
+    if ! command -v "$xfconf_cmd" >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ -z "${DISPLAY:-}" && -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -z "${CALAMARES_XFCONF_QUERY:-}" ]]; then
+        return 0
+    fi
+    "$xfconf_cmd" -c thunar-volman -p /automount-drives/enabled -n -t bool -s false >/dev/null 2>&1 || true
+    "$xfconf_cmd" -c thunar-volman -p /automount-media/enabled -n -t bool -s false >/dev/null 2>&1 || true
+    "$xfconf_cmd" -c thunar-volman -p /autobrowse/enabled -n -t bool -s false >/dev/null 2>&1 || true
+}
+
 main() {
     local autostart=0
     local launch_args=()
@@ -390,6 +403,7 @@ main() {
         echo "从本机恢复分区 (BBTTMS-Recovery) 手动启动，跳过在线更新。"
     else
         perform_safe_update || true
+        disable_live_thunar_volman
     fi
 
     if [[ "${CALAMARES_SKIP_LAUNCH:-0}" == "1" ]]; then

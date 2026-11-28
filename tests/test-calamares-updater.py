@@ -181,7 +181,8 @@ class CalamaresUpdaterTests(unittest.TestCase):
         return out.split()[1]
 
     def run_launcher(self, *args: str, bootmnt_label: str = "BBTTMS-202611",
-                     conf: Path | None = None, timeout_max: int = 2) -> subprocess.CompletedProcess:
+                     conf: Path | None = None, timeout_max: int = 2,
+                     extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         env = dict(
             os.environ,
             CALAMARES_UPDATER_CONF=str(conf or self.conf),
@@ -200,6 +201,8 @@ class CalamaresUpdaterTests(unittest.TestCase):
             CALAMARES_SUDO="",
             CALAMARES_TEST_LAUNCH_LOG=str(self.launch_log),
         )
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True)
 
     def test_01_recovery_autostart_skips_update_and_launch(self):
@@ -357,6 +360,49 @@ class CalamaresUpdaterTests(unittest.TestCase):
         self.assertIn("已回退到内置版本", res.stdout)
         self.assertEqual(self.pkg_version("calamares"), "3.4.2-43")
         self.assertEqual(self.launch_log.read_text().strip(), "3.4.2-43 -d")
+
+    def _make_fake_xfconf_query(self, log_path: Path) -> Path:
+        xfconf = self.base / "fake-xfconf-query"
+        xfconf.write_text(
+            "#!/bin/bash\n"
+            f"printf '%s\\n' \"$*\" >> {str(log_path)!r}\n"
+        )
+        xfconf.chmod(0o755)
+        return xfconf
+
+    def test_11_disables_thunar_volman_on_install_media(self):
+        xfconf_log = self.base / "xfconf.log"
+        fake_xfconf = self._make_fake_xfconf_query(xfconf_log)
+        bad_conf = self.base / "missing-for-volman.conf"
+        bad_conf.write_text(
+            f"[options]\nArchitecture = {ARCH}\n[bbttms-live]\nServer = file:///nonexistent-bbttms-repo-xyz\n"
+        )
+        res = self.run_launcher(
+            "--autostart",
+            bootmnt_label="BBTTMS-202611",
+            conf=bad_conf,
+            timeout_max=1,
+            extra_env={"CALAMARES_XFCONF_QUERY": str(fake_xfconf)},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = xfconf_log.read_text().splitlines()
+        self.assertEqual(lines, [
+            "-c thunar-volman -p /automount-drives/enabled -n -t bool -s false",
+            "-c thunar-volman -p /automount-media/enabled -n -t bool -s false",
+            "-c thunar-volman -p /autobrowse/enabled -n -t bool -s false",
+        ])
+
+    def test_12_does_not_touch_thunar_volman_in_recovery_autostart(self):
+        xfconf_log = self.base / "xfconf-recovery.log"
+        fake_xfconf = self._make_fake_xfconf_query(xfconf_log)
+        res = self.run_launcher(
+            "--autostart",
+            bootmnt_label="BBTTMS-Recovery",
+            extra_env={"CALAMARES_XFCONF_QUERY": str(fake_xfconf)},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(xfconf_log.exists())
+        self.assertFalse(self.launch_log.exists())
 
 
 if __name__ == "__main__":

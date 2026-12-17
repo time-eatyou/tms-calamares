@@ -682,6 +682,14 @@ The installer will quit and all changes will be lost.</source>
   <context>
     <name>ChoicePage</name>
     <message>
+      <source>Partition tool:</source>
+      <translation>分区工具：</translation>
+    </message>
+    <message>
+      <source>parted mode does not support installing alongside an existing system. Switch to sfdisk to use this option.</source>
+      <translation>parted 模式不支持与现有系统并存安装。要使用此选项，请切换到 sfdisk。</translation>
+    </message>
+    <message>
       <location filename="../src/modules/partition/gui/ChoicePage.cpp" line="137"/>
       <source>Select storage de&amp;vice:</source>
       <comment>@label</comment>
@@ -1018,6 +1026,18 @@ The installer will quit and all changes will be lost.</source>
   </context>
   <context>
     <name>Config</name>
+    <message>
+      <source>parted (compatibility mode)</source>
+      <translation>parted（兼容模式）</translation>
+    </message>
+    <message>
+      <source>sfdisk (default)</source>
+      <translation>sfdisk（默认）</translation>
+    </message>
+    <message>
+      <source>Use parted if sfdisk cannot partition your disk. In parted mode, installing alongside an existing system and resizing existing partitions are unavailable.</source>
+      <translation>如果 sfdisk 无法对磁盘分区，请使用 parted。parted 模式不支持与现有系统并存安装，也不支持调整已有分区的大小。</translation>
+    </message>
     <message>
       <location filename="../src/modules/finished/Config.cpp" line="142"/>
       <source>Setup Failed</source>
@@ -1663,6 +1683,10 @@ The installer will quit and all changes will be lost.</source>
   </context>
   <context>
     <name>EditExistingPartitionDialog</name>
+    <message>
+      <source>&lt;b&gt;Resize unavailable in parted mode.&lt;/b&gt; You can keep or format this partition and change its mount point, label, or flags. Switch to sfdisk to resize it.</source>
+      <translation>&lt;b&gt;parted 模式不支持调整分区大小。&lt;/b&gt;您仍可保留或格式化此分区，也可修改挂载点、卷标或标志。如需调整大小，请切换到 sfdisk。</translation>
+    </message>
     <message>
       <location filename="../src/modules/partition/gui/EditExistingPartitionDialog.ui" line="24"/>
       <source>Edit Existing Partition</source>
@@ -3292,7 +3316,150 @@ The installer will quit and all changes will be lost.</source>
     </message>
   </context>
   <context>
+    <name>PartedBackend</name>
+    <message>
+      <source>The target device is missing.</source>
+      <translation>缺少目标存储设备。</translation>
+    </message>
+    <message>
+      <source>The target device or partition is missing.</source>
+      <translation>缺少目标存储设备或分区。</translation>
+    </message>
+    <message>
+      <source>Use printable ASCII for the GPT partition name in parted mode, or switch to sfdisk.</source>
+      <translation>在 parted 模式下，GPT 分区名只能使用可打印的 ASCII 字符。如需使用其他字符，请切换到 sfdisk。</translation>
+    </message>
+    <message>
+      <source>The extended partition still contains logical partitions.</source>
+      <translation>该扩展分区中仍有逻辑分区。</translation>
+    </message>
+    <message>
+      <source>Command timed out: %1</source>
+      <translation>命令执行超时：%1</translation>
+    </message>
+    <message>
+      <source>Command failed (exit code %1): %2</source>
+      <translation>命令执行失败（退出码 %1）：%2</translation>
+    </message>
+    <message>
+      <source>Unsupported partition flags: %1</source>
+      <translation>不支持的分区标志：%1</translation>
+    </message>
+    <message>
+      <source>The target device geometry is invalid.</source>
+      <translation>目标设备的几何参数无效。</translation>
+    </message>
+    <message>
+      <source>The target array does not match the RAID plan.</source>
+      <translation>目标阵列与 RAID 安装计划不符。</translation>
+    </message>
+    <message>
+      <source>Cannot uniquely identify the planned partition on %1.</source>
+      <translation>无法在 %1 上唯一定位计划中的分区。</translation>
+    </message>
+    <message>
+      <source>Invalid parted machine output.</source>
+      <translation>parted 的机器可读输出无效。</translation>
+    </message>
+    <message>
+      <source>parted did not identify a partition table.</source>
+      <translation>parted 未识别到分区表。</translation>
+    </message>
+    <message>
+      <source>parted returned a different device for %1.</source>
+      <translation>parted 返回的设备与 %1 不符。</translation>
+    </message>
+    <message>
+      <source>parted could not create the partition table.</source>
+      <translation>parted 无法创建分区表。</translation>
+    </message>
+    <message>
+      <source>parted mode supports creating only GPT and MSDOS tables.</source>
+      <translation>parted 模式仅支持创建 GPT 和 MSDOS 分区表。</translation>
+    </message>
+    <message>
+      <source>parted could not create the partition.</source>
+      <translation>parted 无法创建分区。</translation>
+    </message>
+    <message>
+      <source>The planned partition range is invalid.</source>
+      <translation>计划中的分区扇区范围无效。</translation>
+    </message>
+    <message>
+      <source>The partition table does not match the planned type.</source>
+      <translation>磁盘上的分区表与计划中的类型不符。</translation>
+    </message>
+    <message>
+      <source>parted mode supports creating partitions only on GPT and MSDOS tables.</source>
+      <translation>parted 模式仅支持在 GPT 和 MSDOS 分区表上创建分区。</translation>
+    </message>
+    <message>
+      <source>sgdisk is required to set GPT partition attributes.</source>
+      <translation>设置 GPT 分区属性需要 sgdisk。</translation>
+    </message>
+    <message>
+      <source>The new partition device did not appear: %1</source>
+      <translation>新分区的设备节点未出现：%1</translation>
+    </message>
+    <message>
+      <source>The partition model could not record the number for %1.</source>
+      <translation>无法在分区模型中记录 %1 的分区编号。</translation>
+    </message>
+    <message>
+      <source>Invalid MSDOS partition type: %1</source>
+      <translation>MSDOS 分区类型无效：%1</translation>
+    </message>
+    <message>
+      <source>Could not format the new partition: %1</source>
+      <translation>无法格式化新分区：%1</translation>
+    </message>
+    <message>
+      <source>parted could not set the partition flags.</source>
+      <translation>parted 无法设置分区标志。</translation>
+    </message>
+    <message>
+      <source>parted could not delete the partition.</source>
+      <translation>parted 无法删除分区。</translation>
+    </message>
+    <message>
+      <source>parted reported different disk geometry for %1.</source>
+      <translation>parted 报告的 %1 的磁盘几何参数不符。</translation>
+    </message>
+    <message>
+      <source>lsblk did not return valid partition data for %1.</source>
+      <translation>lsblk 未返回 %1 的有效分区数据。</translation>
+    </message>
+    <message>
+      <source>Cannot verify the geometry and type of %1 with lsblk.</source>
+      <translation>无法通过 lsblk 核验 %1 的几何参数和分区类型。</translation>
+    </message>
+    <message>
+      <source>lsblk returned an invalid MSDOS type for %1.</source>
+      <translation>lsblk 返回了 %1 的无效 MSDOS 分区类型。</translation>
+    </message>
+    <message>
+      <source>Neither sfdisk nor parted could read the partition table on %1.</source>
+      <translation>sfdisk 和 parted 均无法读取 %1 上的分区表。</translation>
+    </message>
+    <message>
+      <source>The partition-table probe returned an invalid table.</source>
+      <translation>分区表探测返回了无效的分区表。</translation>
+    </message>
+  </context>
+  <context>
     <name>PartitionPage</name>
+    <message>
+      <source>Partition tool:</source>
+      <translation>分区工具：</translation>
+    </message>
+    <message>
+      <source>Partition resize is unavailable</source>
+      <translation>无法调整分区大小</translation>
+    </message>
+    <message>
+      <source>Your plan includes resizing existing partitions, which is unavailable in parted mode. Revert all changes or switch to sfdisk.</source>
+      <translation>当前计划包含调整已有分区大小的操作，parted 模式不支持此操作。请撤销所有更改或切换到 sfdisk。</translation>
+    </message>
     <message>
       <location filename="../src/modules/partition/gui/PartitionPage.ui" line="26"/>
       <source>Storage de&amp;vice:</source>
@@ -3406,6 +3573,10 @@ The installer will quit and all changes will be lost.</source>
   </context>
   <context>
     <name>PartitionViewStep</name>
+    <message>
+      <source>Partition tool:</source>
+      <translation>分区工具：</translation>
+    </message>
     <message>
       <location filename="../src/modules/partition/PartitionViewStep.cpp" line="56"/>
       <source>Gathering system information…</source>
@@ -3949,6 +4120,10 @@ Output:
   </context>
   <context>
     <name>ResizePartitionJob</name>
+    <message>
+      <source>parted mode does not support resizing existing partitions. Switch to sfdisk and try again.</source>
+      <translation>parted 模式不支持调整已有分区的大小。请切换到 sfdisk 后重试。</translation>
+    </message>
     <message>
       <location filename="../src/modules/partition/jobs/ResizePartitionJob.cpp" line="39"/>
       <source>Resize partition %1</source>

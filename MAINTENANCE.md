@@ -33,6 +33,7 @@
 - 修复自动分区页选择磁盘后界面锁死：`BootLoaderModel` 更新时会同步触发下拉框读取模型，模型锁改为允许同线程重入，避免 `clear()` 持锁期间回调 `data()` 再次加锁形成自锁。
 - 主机名继续使用启动安装器时生成的 `gg-` 加 16 位随机字符，但发行版配置将其锁定为只读；C++ 与 QML 用户页面均不可修改，配置层也拒绝覆盖已生成的随机值。
 - 普通 BIOS 自动分区不再显示独立引导目标下拉框；系统盘切换、自动方案应用和离开页面时都会把引导安装目标同步为所选系统盘。既有 RAID1 的专用多盘或显式引导计划保持原逻辑。
+- 实现作业层双分区执行引擎（默认 `sfdisk`，界面可手动切换 `parted` 兼容模式）：新增 `core/PartitionTool.h` 与 `core/PartedBackend.{h,cpp}`，强制 `LC_ALL=C`/`LANG=C`/`LANGUAGE=C` 与 `--align none unit s`，接入 `CreatePartitionTableJob`、`CreatePartitionJob`、`SetPartFlagsJob`、`DeletePartitionJob` 分流及 `ResizePartitionJob` 兜底拒绝；格式化直接复用原 `FileSystem` 对象以保留 LUKS 口令、内层文件系统及 `features`；`StorageExecutionGuard::readState()` 在 `sfdisk --json` 失败且 `wipefs` 证实存在分区表签名时提供只读 `parted -m + lsblk` 回退；`ChoicePage`、`PartitionPage`、`EditExistingPartitionDialog` 与 `PartitionViewStep` 摘要页实现双向工具切换、Alongside/Resize 拦截与中文翻译。
 
 ## 注意事项
 
@@ -64,7 +65,8 @@
 - IMSM 单盘自动释放包 `calamares-3.4.2-37-x86_64.pkg.tar.zst`，SHA-256：`d5ee51a7aa130a4b1e177ff56b3239f221a170a65e62b35ccbc72d7c5b35ef40`。
 - 磁盘选择界面自锁修复包 `calamares-3.4.2-38-x86_64.pkg.tar.zst`，SHA-256：`b3698aa34675c8fc51d042ce0b4508e42c3e0f298c6dbc67a2d4c7266c11b694`。
 - 随机主机名锁定与 BIOS 引导盘自动跟随包 `calamares-3.4.2-39-x86_64.pkg.tar.zst`，SHA-256：`18354324effd44232bef6feae7cbc3b19e6db31aa5bac765e148f1ed4b571e8c`。
-- 当前 `calamares.zip` SHA-256：`3c419fce1cb98ce8437151475f9601fd4c06a7f2eeacddf4641dce60ea6c24ae`。
+- 当前 `calamares.zip` SHA-256：`263fbc04d34c147f039c1cbce0fa9d627bdcefaf5f302798870fbd5dd1fa8d51`。
+- 双分区执行引擎（`sfdisk` / `parted`）测试包 `calamares-3.4.2-48-x86_64.pkg.tar.zst`，SHA-256：`7c4d05be26d537e61dc8001b3e0fee0e9cee30d0f886d943c7e2ed70082a0132`（调试包 `calamares-debug-3.4.2-48-x86_64.pkg.tar.zst`，SHA-256：`021ec758fe3ff2e8a8a88b056bff66981ca91f752a324a9da211358f33aa359d`）。
 
 ## 命令记录
 
@@ -150,6 +152,7 @@
 - 待在出现容量不匹配 PMBR 的 PERC H310 `/dev/sda` 实机上安装 3.4.2-35，验证选择“擦除磁盘”后可建立新 GPT 并继续安装；本地验证未对真实磁盘执行破坏性写入。
 - 待在当前单成员 IMSM 实机上安装 3.4.2-37，验证确认界面不改变阵列，正式安装能依次释放 `cl-*`、停止 `/dev/md126` 与 `/dev/md127`、清除 `/dev/sdb` IMSM 元数据并继续自动分区；本地测试未执行真实磁盘写入。
 - 3.4.2-38 尚未上传到 `192.168.10.220`：远端写入安全审查要求用户明确授权上传和覆盖安装。授权后需重复切换 `/dev/md127 → /dev/sdb → /dev/sda`，确认界面可操作，并只读核对 `/dev/md127` 仍为 clean `[UU]`、成员和磁盘签名未变化。
+- 2026-11-30：针对 `util-linux 2.41.3` 在 `AL14SEB030N`（`optimal_io_size=16776704`）执行 `sfdisk --force --append` 发生 SIGSEGV 的问题，已按 `PARTED_DUAL_BACKEND_DESIGN.md` 完成双分区执行引擎源码实现、单元测试（`partedbackendtest` 22 项、`partitionconfigtest` 10 项、`partitiontablepolicytest` 11 项、`storageexecutionguardtest` 17 项、`raidprobetest` 14 项、`partitionclearmountsjobtest` 3 项、`partitioncreatelayoutstest` 5 项、`test-storage-safety.py` 28 项、`xmllint` 及 `git diff --check` 全部通过）及 `calamares 3.4.2-48` 干净构建与 `ldd`/离屏启动自检；待在 QEMU 及故障 `AL14SEB030N` 实机上安装测试端到端写盘流程。
 
 ## BBTTMS 单盘 Live 恢复集成
 

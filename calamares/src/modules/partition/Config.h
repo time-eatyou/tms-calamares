@@ -21,6 +21,9 @@
 class Config : public QObject
 {
     Q_OBJECT
+    Q_PROPERTY( PartitionTool partitionTool READ partitionTool WRITE setPartitionTool NOTIFY partitionToolChanged )
+    Q_PROPERTY( bool showPartitionToolSelector READ showPartitionToolSelector CONSTANT FINAL )
+
     ///@brief The installation choice (Erase, Alongside, ...)
     Q_PROPERTY( InstallChoice installChoice READ installChoice WRITE setInstallChoice NOTIFY installChoiceChanged )
 
@@ -80,6 +83,20 @@ public:
     };
     Q_ENUM( LuksGeneration )
     static const NamedEnumTable< LuksGeneration >& luksGenerationNames();
+
+    enum class PartitionTool
+    {
+        Sfdisk,
+        Parted
+    };
+    Q_ENUM( PartitionTool )
+
+    static const NamedEnumTable< PartitionTool >& partitionToolNames();
+    static QString partitionToolDisplayName( PartitionTool tool );
+    static QString partitionToolTooltip();
+    PartitionTool partitionTool() const { return m_partitionTool; }
+    void setPartitionTool( PartitionTool tool );
+    bool showPartitionToolSelector() const { return m_showPartitionToolSelector; }
 
     void setConfigurationMap( const QVariantMap& );
     /** @brief Set GS values where other modules configuration has priority
@@ -203,6 +220,7 @@ public Q_SLOTS:
     void setReplaceFilesystemChoice( const QString& filesystemName );
 
 Q_SIGNALS:
+    void partitionToolChanged( PartitionTool );
     void installChoiceChanged( InstallChoice );
     void swapChoiceChanged( SwapChoice );
     void eraseModeFilesystemChanged( const QString& );
@@ -221,6 +239,8 @@ private:
     SwapChoice m_swapChoice = NoSwap;
     LuksGeneration m_luksFileSystemType = LuksGeneration::Luks1;
     InstallChoice m_initialInstallChoice = NoChoice;
+    PartitionTool m_partitionTool = PartitionTool::Sfdisk;
+    bool m_showPartitionToolSelector = true;
     InstallChoice m_installChoice = NoChoice;
     qreal m_requiredStorageGiB = 0.0;  // May duplicate setting in the welcome module
     QStringList m_requiredPartitionTableType;

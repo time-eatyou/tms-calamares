@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "StorageExecutionGuard.h"
 #include "DeviceIdentity.h"
+#include "PartedBackend.h"
 #include "utils/Logger.h"
 #include "utils/System.h"
+
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -44,12 +47,13 @@ fail( QString* reason, const QString& message )
 bool
 readIdentity( const QString& node, ExecutionIdentity& identity, QString* reason )
 {
-    const auto block = Calamares::System::runCommand(
-        { "lsblk", "--json", "--bytes", "--nodeps", "--output", "PATH,MAJ:MIN,SIZE,LOG-SEC,PTTYPE", node },
-        std::chrono::seconds( 15 ) );
-    if ( block.getExitCode() != 0 || !parseBlockIdentity( block.getOutput().toUtf8(), identity, reason ) )
+    QByteArray output;
+    if ( !PartedBackend::runReadCommand(
+             { "lsblk", "--json", "--bytes", "--nodeps", "--output", "PATH,MAJ:MIN,SIZE,LOG-SEC,PTTYPE", node },
+             output, reason )
+         || !parseBlockIdentity( output, identity, reason ) )
     {
-        return fail( reason, "Cannot read block geometry for " + node + ": " + block.getOutput() );
+        return false;
     }
     identity.deviceNode = node;
     identity.stableId = stableIdentityForNode( node );
@@ -60,6 +64,91 @@ readIdentity( const QString& node, ExecutionIdentity& identity, QString* reason 
     return true;
 }
 bool
+isExtendedMsdos( const QString& label, const QString& type )
+{
+    if ( label != "dos" && label != "msdos" )
+    {
+        return false;
+    }
+    bool ok = false;
+    const uint id = type.toUInt( &ok, 16 );
+    return ok && ( id == 0x05 || id == 0x0f || id == 0x85 );
+}
+
+qint64
+extendedKernelSize( qint64 length, qint64 logicalSectorSize )
+{
+    // Linux exposes only a small placeholder for an MSDOS extended partition.
+    const qint64 sectorRatio = logicalSectorSize / 512;
+    return qMin( length * sectorRatio, qMax< qint64 >( 2, sectorRatio ) );
+}
+
+bool
+readPartedTable( const QString& node, Snapshot& state, QString* reason )
+{
+    PartedBackend::MachineTable table;
+    QByteArray output;
+    if ( !PartedBackend::readMachineTable( node, table, reason ) )
+    {
+        return false;
+    }
+    if ( table.totalSectors != state.identity.logicalSectors || table.logicalSectorSize != state.identity.logicalSectorSize )
+    {
+        return fail( reason, QCoreApplication::translate( "PartedBackend", "parted reported different disk geometry for %1." ).arg( node ) );
+    }
+    if ( !PartedBackend::runReadCommand(
+             { "lsblk", "--json", "--bytes", "--list", "--output", "PATH,START,SIZE,PARTTYPE", node }, output, reason ) )
+    {
+        return false;
+    }
+    const auto devices = QJsonDocument::fromJson( output ).object().value( "blockdevices" );
+    if ( !devices.isArray() || devices.toArray().isEmpty() )
+    {
+        return fail( reason, QCoreApplication::translate( "PartedBackend", "lsblk did not return valid partition data for %1." ).arg( node ) );
+    }
+
+    QHash< QString, QJsonObject > byPath;
+    for ( const auto& entry : devices.toArray() )
+    {
+        const auto info = entry.toObject();
+        byPath.insert( info.value( "path" ).toString(), info );
+    }
+    QHash< QString, QString > types;
+    for ( const auto& partition : table.partitions )
+    {
+        const QString path = PartedBackend::partitionDevicePath( table.deviceNode, partition.number );
+        const auto info = byPath.value( path );
+        QString type = info.value( "parttype" ).toString();
+        bool startOk = false;
+        bool sizeOk = false;
+        const auto start = info.value( "start" ).toVariant().toLongLong( &startOk );
+        const auto size = info.value( "size" ).toVariant().toLongLong( &sizeOk );
+        const auto sectorSize = table.logicalSectorSize;
+        const auto expectedSize = isExtendedMsdos( table.labelType, type )
+            ? extendedKernelSize( partition.lengthSectors, sectorSize ) * 512
+            : partition.lengthSectors * sectorSize;
+        if ( type.isEmpty() || !startOk || !sizeOk || sectorSize % 512
+             || start != partition.firstSector * ( sectorSize / 512 ) || size != expectedSize )
+        {
+            return fail( reason,
+                         QCoreApplication::translate( "PartedBackend", "Cannot verify the geometry and type of %1 with lsblk." ).arg( path ) );
+        }
+        if ( table.labelType == "msdos" )
+        {
+            bool typeOk = false;
+            const uint id = type.toUInt( &typeOk, 16 );
+            if ( !typeOk || id > 0xff )
+            {
+                return fail( reason, QCoreApplication::translate( "PartedBackend", "lsblk returned an invalid MSDOS type for %1." ).arg( path ) );
+            }
+            type = QString::number( id, 16 );
+        }
+        types.insert( path, type );
+    }
+    return PartedBackend::toSfdiskStyleTableJson( table, state.table, reason, types );
+}
+
+bool
 readState( const QString& node, Snapshot& state, QString* reason )
 {
     if ( !readIdentity( node, state.identity, reason ) )
@@ -67,28 +156,36 @@ readState( const QString& node, Snapshot& state, QString* reason )
         return false;
     }
     const auto table = Calamares::System::runCommand( { "sfdisk", "--json", node }, std::chrono::seconds( 15 ) );
-    if ( table.getExitCode() == 0 && parseSfdiskTable( table.getOutput().toUtf8(), state.table, reason ) )
+    QString sfdiskError;
+    if ( table.getExitCode() != 0 || !parseSfdiskTable( table.getOutput().toUtf8(), state.table, &sfdiskError ) )
     {
-    }
-    else
-    {
-        // lsblk may still contain an old udev PTTYPE. Independently prove that
-        // this is an unpartitioned device, rather than treating probe failure as absence.
-        const auto signatures
-            = Calamares::System::runCommand( { "wipefs", "--json", "--no-act", node }, std::chrono::seconds( 15 ) );
-        QJsonParseError error;
-        const auto signatureDoc = QJsonDocument::fromJson( signatures.getOutput().toUtf8(), &error );
-        if ( signatures.getExitCode() != 0 || error.error != QJsonParseError::NoError
-             || !signatureDoc.object().value( "signatures" ).isArray() )
+        // lsblk may still contain an old udev PTTYPE. Prove table presence
+        // independently before asking parted to interpret the disk.
+        QByteArray output;
+        if ( !PartedBackend::runReadCommand( { "wipefs", "--json", "--no-act", node }, output, reason ) )
+        {
+            return false;
+        }
+        const auto signatures = QJsonDocument::fromJson( output ).object().value( "signatures" );
+        if ( !signatures.isArray() )
         {
             return fail( reason, "Cannot verify partition-table absence on " + node );
         }
-        for ( const auto& signature : signatureDoc.object().value( "signatures" ).toArray() )
+        for ( const auto& signature : signatures.toArray() )
         {
-            const QString type = signature.toObject().value( "type" ).toString();
-            if ( type == "gpt" || type == "dos" || type == "PMBR" || type == "bsd" || type == "mac" )
+            const QString type = signature.toObject().value( "type" ).toString().toLower();
+            if ( type == "gpt" || type == "dos" || type == "pmbr" || type == "bsd" || type == "mac" )
             {
-                return fail( reason, "A partition-table signature exists but sfdisk could not read it: " + node );
+                cWarning() << "sfdisk could not read" << node << "exit code" << table.getExitCode()
+                           << sfdiskError << table.getOutput() << "Trying read-only parted probe.";
+                QString partedError;
+                if ( !readPartedTable( node, state, &partedError ) )
+                {
+                    return fail( reason,
+                                 QCoreApplication::translate( "PartedBackend", "Neither sfdisk nor parted could read the partition table on %1." )
+                                     .arg( node ) + '\n' + partedError );
+                }
+                break;
             }
         }
     }
@@ -226,7 +323,13 @@ parseSfdiskTable( const QByteArray& output, QJsonObject& table, QString* reason 
     {
         return fail( reason, "The partition-table probe returned invalid JSON." );
     }
-    table = document.object().value( "partitiontable" ).toObject();
+    const auto parsed = document.object().value( "partitiontable" ).toObject();
+    const auto partitions = parsed.value( "partitions" );
+    if ( parsed.value( "label" ).toString().isEmpty() || ( !partitions.isUndefined() && !partitions.isArray() ) )
+    {
+        return fail( reason, QCoreApplication::translate( "PartedBackend", "The partition-table probe returned an invalid table." ) );
+    }
+    table = parsed;
     return true;
 }
 
@@ -587,10 +690,14 @@ mountDeviceNumbers( const QStringList& fields, QSet< QString >& ids, QString* re
     }
     if ( fields.at( separator + 1 ) == "btrfs" )
     {
-        const auto uuid = Calamares::System::runCommand(
-            { "blkid", "--probe", "--output", "value", "--match-tag", "UUID", source }, std::chrono::seconds( 10 ) );
-        const QDir devices( "/sys/fs/btrfs/" + uuid.getOutput().trimmed() + "/devices" );
-        if ( uuid.getExitCode() != 0 || !devices.exists() )
+        QByteArray uuid;
+        if ( !PartedBackend::runReadCommand(
+                 { "blkid", "--probe", "--output", "value", "--match-tag", "UUID", source }, uuid, reason ) )
+        {
+            return false;
+        }
+        const QDir devices( "/sys/fs/btrfs/" + QString::fromUtf8( uuid ).trimmed() + "/devices" );
+        if ( !devices.exists() )
         {
             return fail( reason, "Cannot resolve mounted Btrfs members." );
         }
@@ -710,8 +817,8 @@ verifyEmptyTable( const QString& node, const QString& type, QString* reason )
     // bounded grace period before treating the stale nodes as a hard failure.
     const auto reread
         = Calamares::System::runCommand( { "blockdev", "--rereadpt", node }, std::chrono::seconds( 15 ) );
-    const auto settle = Calamares::System::runCommand(
-        { "udevadm", "settle", "--timeout=10" }, std::chrono::seconds( 12 ) );
+    QString settleError;
+    const bool settled = PartedBackend::settleDevices( &settleError );
     for ( int attempt = 0; attempt < 50 && !remaining.isEmpty(); ++attempt )
     {
         QThread::msleep( 100 );
@@ -724,9 +831,9 @@ verifyEmptyTable( const QString& node, const QString& type, QString* reason )
         {
             detail += ". blockdev --rereadpt failed: " + reread.getOutput().trimmed();
         }
-        if ( settle.getExitCode() != 0 )
+        if ( !settled )
         {
-            detail += ". udevadm settle failed: " + settle.getOutput().trimmed();
+            detail += '\n' + settleError;
         }
         return fail( reason, detail );
     }
@@ -751,7 +858,28 @@ verifyRemovedRange( const QString& node, qint64 start, qint64 length, QString* r
         }
     }
     // Reject stale kernel nodes, even when the table itself was updated.
-    const QDir sys( "/sys/class/block/" + QFileInfo( node ).fileName() );
+    const auto previous = scannedTable( node );
+    const auto sectorSize = state.identity.logicalSectorSize;
+    if ( start < 0 || length <= 0 || start >= state.identity.logicalSectors
+         || length > state.identity.logicalSectors - start || sectorSize % 512 )
+    {
+        return fail( reason, "Partition geometry is outside the device." );
+    }
+    const auto sectorRatio = sectorSize / 512;
+    qint64 kernelLength = length * sectorRatio;
+    for ( const auto& entry : previous.value( "partitions" ).toArray() )
+    {
+        const auto p = entry.toObject();
+        if ( p.value( "start" ).toVariant().toLongLong() == start
+             && p.value( "size" ).toVariant().toLongLong() == length
+             && isExtendedMsdos( previous.value( "label" ).toString(), p.value( "type" ).toString() ) )
+        {
+            kernelLength = extendedKernelSize( length, sectorSize );
+            break;
+        }
+    }
+    const QString diskName = QFileInfo( QFileInfo( node ).canonicalFilePath() ).fileName();
+    const QDir sys( "/sys/class/block/" + diskName );
     for ( const auto& name : sys.entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
     {
         if ( !QFile::exists( sys.filePath( name + "/partition" ) ) )
@@ -763,8 +891,8 @@ verifyRemovedRange( const QString& node, qint64 start, qint64 length, QString* r
         {
             return fail( reason, "Cannot verify kernel state after partition deletion." );
         }
-        if ( first.readAll().trimmed().toLongLong() == start * ( state.identity.logicalSectorSize / 512 )
-             && size.readAll().trimmed().toLongLong() == length * ( state.identity.logicalSectorSize / 512 ) )
+        if ( first.readAll().trimmed().toLongLong() == start * sectorRatio
+             && size.readAll().trimmed().toLongLong() == kernelLength )
         {
             return fail( reason, "The deleted partition still exists in the kernel." );
         }
@@ -819,11 +947,15 @@ verifyPartition( const QString& disk,
             = QStringLiteral( "/sys/dev/block/%1:%2" ).arg( major( st.st_rdev ) ).arg( minor( st.st_rdev ) );
         QFile first( sys + "/start" ), size( sys + "/size" );
         // Kernel partition geometry is always expressed in 512-byte sectors.
+        const auto sectorSize = state.identity.logicalSectorSize;
+        const auto kernelLength = isExtendedMsdos( state.table.value( "label" ).toString(), p.value( "type" ).toString() )
+            ? extendedKernelSize( length, sectorSize )
+            : length * ( sectorSize / 512 );
         if ( !first.open( QIODevice::ReadOnly ) || !size.open( QIODevice::ReadOnly )
              || first.readAll().trimmed().toLongLong() != start * ( state.identity.logicalSectorSize / 512 )
-             || size.readAll().trimmed().toLongLong() != length * ( state.identity.logicalSectorSize / 512 )
+             || size.readAll().trimmed().toLongLong() != kernelLength
              || QFileInfo( QFileInfo( sys ).canonicalFilePath() ).absolutePath()
-                 != QFileInfo( "/sys/class/block/" + QFileInfo( disk ).fileName() ).canonicalFilePath() )
+                 != QFileInfo( "/sys/class/block/" + QFileInfo( QFileInfo( disk ).canonicalFilePath() ).fileName() ).canonicalFilePath() )
         {
             return fail( reason, "Kernel partition node does not match the on-disk partition: " + path );
         }

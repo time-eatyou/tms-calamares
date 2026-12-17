@@ -1768,6 +1768,29 @@ PartitionCoreModule::createRaid1ForDisks( const QStringList& requestedDisks,
     return true;
 }
 
+bool
+PartitionCoreModule::hasPendingResizeJobs() const
+{
+    return hasPendingResizeJobs( nullptr );
+}
+
+bool
+PartitionCoreModule::hasPendingResizeJobs( const Partition* partition ) const
+{
+    for ( const auto* info : m_deviceInfos )
+    {
+        for ( const auto& job : info->jobs() )
+        {
+            const auto* resize = qobject_cast< const ResizePartitionJob* >( job.data() );
+            if ( resize && ( !partition || resize->partition() == partition || resize->partition()->parent() == partition ) )
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 Calamares::JobList
 PartitionCoreModule::jobs( const Config* config ) const
 {
@@ -2020,6 +2043,12 @@ PartitionCoreModule::updateIsDirty()
     if ( oldValue != m_isDirty )
     {
         isDirtyChanged( m_isDirty );
+    }
+    const bool pendingResize = hasPendingResizeJobs();
+    if ( m_hadPendingResizeJobs != pendingResize )
+    {
+        m_hadPendingResizeJobs = pendingResize;
+        Q_EMIT pendingResizeJobsChanged( pendingResize );
     }
 }
 

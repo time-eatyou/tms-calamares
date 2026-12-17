@@ -13,6 +13,9 @@
 
 #include "SetPartitionFlagsJob.h"
 
+#include "core/PartedBackend.h"
+#include "core/PartitionTool.h"
+
 #include "core/KPMHelpers.h"
 
 #include "partition/FileSystem.h"
@@ -139,6 +142,11 @@ SetPartFlagsJob::prettyStatusMessage() const
 Calamares::JobResult
 SetPartFlagsJob::exec()
 {
+    if ( PartitionTool::isPartedSelected() )
+    {
+        return PartedBackend::setPartitionFlags( m_device, partition(), m_flags );
+    }
+
     QStringList flagsList = PartitionTable::flagNames( m_flags );
     cDebug() << "Setting flags on" << m_device->deviceNode() << "partition" << partition()->deviceNode()
              << Logger::DebugList( flagsList );

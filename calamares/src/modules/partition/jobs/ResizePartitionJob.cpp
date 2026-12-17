@@ -11,6 +11,8 @@
 
 #include "ResizePartitionJob.h"
 
+#include "core/PartitionTool.h"
+
 #include "core/KPMHelpers.h"
 
 #include "utils/Units.h"
@@ -60,6 +62,12 @@ ResizePartitionJob::prettyStatusMessage() const
 Calamares::JobResult
 ResizePartitionJob::exec()
 {
+    if ( PartitionTool::isPartedSelected() )
+    {
+        return Calamares::JobResult::error(
+            tr( "parted mode does not support resizing existing partitions. Switch to sfdisk and try again." ) );
+    }
+
     // Restore partition sectors that were modified for preview
     m_partition->setFirstSector( m_oldFirstSector );
     m_partition->setLastSector( m_oldLastSector );

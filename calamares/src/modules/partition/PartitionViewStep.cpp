@@ -92,8 +92,6 @@ PartitionViewStep::continueLoading()
     // Instantiate the manual partitioning page as needed.
     //
     Q_ASSERT( !m_manualPartitionPage );
-    // m_manualPartitionPage = new PartitionPage( m_core );
-    // m_widget->addWidget( m_manualPartitionPage );
 
     m_widget->removeWidget( m_waitingWidget );
     m_waitingWidget->deleteLater();
@@ -101,6 +99,8 @@ PartitionViewStep::continueLoading()
 
     connect( m_core, &PartitionCoreModule::hasRootMountPointChanged, this, &PartitionViewStep::nextPossiblyChanged );
     connect( m_choicePage, &ChoicePage::nextStatusChanged, this, &PartitionViewStep::nextPossiblyChanged );
+    connect( m_core, &PartitionCoreModule::pendingResizeJobsChanged, this, &PartitionViewStep::nextPossiblyChanged );
+    connect( m_config, &Config::partitionToolChanged, this, [ this ] { nextPossiblyChanged( false ); } );
 }
 
 PartitionViewStep::~PartitionViewStep()
@@ -270,6 +270,9 @@ PartitionViewStep::createSummaryWidget() const
     const int MARGIN = Calamares::defaultFontHeight() / 2;
     formLayout->setContentsMargins( MARGIN, 0, MARGIN, MARGIN );
     mainLayout->addLayout( formLayout );
+    const auto tool = m_config->partitionTool();
+    formLayout->addRow( tr( "Partition tool:" ), new QLabel( Config::partitionToolDisplayName( tool ) ) );
+    cDebug() << "Partition tool:" << Config::partitionToolNames().find( tool );
 
 #if defined( DEBUG_PARTITION_UNSAFE ) || defined( DEBUG_PARTITION_BAIL_OUT ) || defined( DEBUG_PARTITION_SKIP )
     auto specialRow = [ = ]( Calamares::ImageType t, const QString& s )
@@ -376,7 +379,7 @@ PartitionViewStep::next()
         {
             if ( !m_manualPartitionPage )
             {
-                m_manualPartitionPage = new PartitionPage( m_core, *m_config );
+                m_manualPartitionPage = new PartitionPage( m_core, m_config );
                 m_widget->addWidget( m_manualPartitionPage );
             }
 
@@ -417,7 +420,8 @@ PartitionViewStep::isNextEnabled() const
 
     if ( m_manualPartitionPage && m_widget->currentWidget() == m_manualPartitionPage )
     {
-        return m_core->hasRootMountPoint();
+        return m_core->hasRootMountPoint()
+            && !( m_config->partitionTool() == Config::PartitionTool::Parted && m_core->hasPendingResizeJobs() );
     }
 
     return false;
@@ -712,8 +716,13 @@ PartitionViewStep::onLeave()
     const QString startList = QStringLiteral( "<br/><br/><ul>" );
     const QString endList = QStringLiteral( "</ul><br/><br/>" );
 
-    if ( m_widget->currentWidget() == m_manualPartitionPage )
+    if ( m_manualPartitionPage && m_widget->currentWidget() == m_manualPartitionPage )
     {
+        if ( m_config->partitionTool() == Config::PartitionTool::Parted && m_core->hasPendingResizeJobs() )
+        {
+            m_manualPartitionPage->warnPendingResizeJobs();
+            return;
+        }
         if ( PartUtils::isEfiSystem() )
         {
             const QString espMountPoint

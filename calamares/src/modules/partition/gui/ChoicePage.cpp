@@ -116,14 +116,28 @@ ChoicePage::ChoicePage( Config* config, QWidget* parent )
     m_mainLayout->setStretchFactor( m_rightLayout, 1 );
     m_drivesLabel->setBuddy( m_drivesCombo );
 
-    m_drivesLayout->addWidget( m_drivesCombo );
+    m_drivesLayout->insertWidget( 3, m_drivesCombo );
 
     m_createRaid1Button = new QPushButton( this );
-    m_drivesLayout->addWidget( m_createRaid1Button );
+    m_drivesLayout->insertWidget( 4, m_createRaid1Button );
 
     m_deviceInfoWidget = new DeviceInfoWidget;
-    m_drivesLayout->addWidget( m_deviceInfoWidget );
-    m_drivesLayout->addStretch();
+    m_drivesLayout->insertWidget( 5, m_deviceInfoWidget );
+
+    for ( const auto tool : { Config::PartitionTool::Sfdisk, Config::PartitionTool::Parted } )
+    {
+        m_partitionToolCombo->addItem( QString(), QVariant::fromValue( tool ) );
+    }
+    m_partitionToolLabel->setVisible( m_config->showPartitionToolSelector() );
+    m_partitionToolCombo->setVisible( m_config->showPartitionToolSelector() );
+    m_partitionToolCombo->setCurrentIndex( m_partitionToolCombo->findData( QVariant::fromValue( m_config->partitionTool() ) ) );
+    connect( m_partitionToolCombo, &QComboBox::currentIndexChanged, this, [ this ]( int index )
+    {
+        if ( index >= 0 )
+        {
+            m_config->setPartitionTool( m_partitionToolCombo->itemData( index ).value< Config::PartitionTool >() );
+        }
+    } );
 
     m_messageLabel->setWordWrap( true );
     m_messageLabel->hide();
@@ -158,6 +172,13 @@ void
 ChoicePage::retranslate()
 {
     retranslateUi( this );
+    for ( int index = 0; index < m_partitionToolCombo->count(); ++index )
+    {
+        m_partitionToolCombo->setItemText(
+            index, Config::partitionToolDisplayName( m_partitionToolCombo->itemData( index ).value< Config::PartitionTool >() ) );
+    }
+    m_partitionToolCombo->setToolTip( Config::partitionToolTooltip() );
+    m_partitionToolLabel->setToolTip( Config::partitionToolTooltip() );
     m_drivesLabel->setText( tr( "Select storage de&vice:", "@label" ) );
     m_createRaid1Button->setText( tr( "Select two disks for RAID1", "@action" ) );
     m_previewBeforeLabel->setText( tr( "Current:", "@label" ) );
@@ -203,6 +224,8 @@ ChoicePage::init( PartitionCoreModule* core )
     m_isEfi = PartUtils::isEfiSystem();
 
     setupChoices();
+    connect( m_config, &Config::partitionToolChanged, this, &ChoicePage::syncPartitionTool );
+    syncPartitionTool();
 
     // We need to do this because a PCM revert invalidates the deviceModel.
     connect( core,
@@ -532,8 +555,11 @@ ChoicePage::continueApplyDeviceChoice()
         // RAID installation must be an explicit choice. Never inherit the
         // distribution's ordinary-disk default erase action.
         m_config->setSwapChoice( isRaid ? Config::SwapChoice::NoSwap : m_config->initialSwapChoice() );
+        const auto initialChoice = m_config->initialInstallChoice();
+        const bool alongsideBlocked = initialChoice == InstallChoice::Alongside
+            && m_config->partitionTool() == Config::PartitionTool::Parted;
         m_config->setInstallChoice(
-            ( m_storageTransition || isRaid ) ? InstallChoice::NoChoice : m_config->initialInstallChoice() );
+            ( m_storageTransition || isRaid || alongsideBlocked ) ? InstallChoice::NoChoice : initialChoice );
         checkInstallChoiceRadioButton( m_config->installChoice() );
     }
 
@@ -1875,6 +1901,7 @@ ChoicePage::setupActions()
         force_uncheck( m_grp, m_replaceButton );
     }
 
+    m_alongsideButton->setEnabled( m_config->partitionTool() != Config::PartitionTool::Parted );
     if ( atLeastOneCanBeResized )
     {
         m_alongsideButton->show();
@@ -2008,6 +2035,11 @@ ChoicePage::isNextEnabled() const
 bool
 ChoicePage::calculateNextEnabled() const
 {
+    if ( m_config->installChoice() == InstallChoice::Alongside
+         && m_config->partitionTool() == Config::PartitionTool::Parted )
+    {
+        return false;
+    }
     auto sm_p = m_beforePartitionBarsView ? m_beforePartitionBarsView->selectionModel() : nullptr;
 
     switch ( m_config->installChoice() )
@@ -2278,8 +2310,61 @@ ChoicePage::shouldShowEncryptWidget( Config::InstallChoice choice ) const
 }
 
 void
+ChoicePage::syncPartitionTool()
+{
+    {
+        const QSignalBlocker blocker( m_partitionToolCombo );
+        m_partitionToolCombo->setCurrentIndex(
+            m_partitionToolCombo->findData( QVariant::fromValue( m_config->partitionTool() ) ) );
+    }
+    const bool parted = m_config->partitionTool() == Config::PartitionTool::Parted;
+    m_alongsideButton->setEnabled( !parted );
+    updateAlongsideDescription();
+
+    const QString blockedMessage = tr( "parted mode does not support installing alongside an existing system. "
+                                       "Switch to sfdisk to use this option." );
+    if ( parted && m_config->installChoice() == InstallChoice::Alongside )
+    {
+        checkInstallChoiceRadioButton( InstallChoice::NoChoice );
+        m_config->setInstallChoice( InstallChoice::NoChoice );
+        if ( m_beforePartitionBarsView && m_beforePartitionBarsView->selectionModel() && selectedDevice() )
+        {
+            applyActionChoice( InstallChoice::NoChoice );
+        }
+        m_messageLabel->setText( blockedMessage );
+        m_messageLabel->show();
+    }
+    else if ( !parted && m_messageLabel->text() == blockedMessage )
+    {
+        m_messageLabel->clear();
+        m_messageLabel->hide();
+    }
+
+    updateNextEnabled();
+}
+
+void
+ChoicePage::updateAlongsideDescription()
+{
+    if ( !m_alongsideButton )
+    {
+        return;
+    }
+    QString description = tr( "<strong>Install alongside</strong><br/>"
+                               "The installer will shrink a partition to make room for %1." )
+                              .arg( Calamares::Branding::instance()->shortVersionedName() );
+    if ( m_config->partitionTool() == Config::PartitionTool::Parted )
+    {
+        description += QStringLiteral( "<br/>" )
+            + tr( "parted mode does not support installing alongside an existing system. Switch to sfdisk to use this option." );
+    }
+    m_alongsideButton->setText( description );
+}
+
+void
 ChoicePage::updateActionDescriptionsTr()
 {
+    updateAlongsideDescription();
     if ( m_osproberEntriesCount == 0 )
     {
         cDebug() << "Setting texts for 0 osprober entries";
@@ -2291,10 +2376,6 @@ ChoicePage::updateActionDescriptionsTr()
         m_eraseButton->setText( tr( "<strong>Erase disk</strong><br/>"
                                     "This will <font color=\"red\">delete</font> all data "
                                     "currently present on the selected storage device." ) );
-
-        m_alongsideButton->setText( tr( "<strong>Install alongside</strong><br/>"
-                                        "The installer will shrink a partition to make room for %1." )
-                                        .arg( Calamares::Branding::instance()->shortVersionedName() ) );
 
         m_replaceButton->setText( tr( "<strong>Replace a partition</strong><br/>"
                                       "Replaces a partition with %1." )
@@ -2311,10 +2392,6 @@ ChoicePage::updateActionDescriptionsTr()
                                          "before any change is made to the storage device." )
                                          .arg( m_osproberOneEntryName ) );
 
-            m_alongsideButton->setText( tr( "<strong>Install alongside</strong><br/>"
-                                            "The installer will shrink a partition to make room for %1." )
-                                            .arg( Calamares::Branding::instance()->shortVersionedName() ) );
-
             m_eraseButton->setText( tr( "<strong>Erase disk</strong><br/>"
                                         "This will <font color=\"red\">delete</font> all data "
                                         "currently present on the selected storage device." ) );
@@ -2330,10 +2407,6 @@ ChoicePage::updateActionDescriptionsTr()
                                          "What would you like to do?<br/>"
                                          "You will be able to review and confirm your choices "
                                          "before any change is made to the storage device." ) );
-
-            m_alongsideButton->setText( tr( "<strong>Install alongside</strong><br/>"
-                                            "The installer will shrink a partition to make room for %1." )
-                                            .arg( Calamares::Branding::instance()->shortVersionedName() ) );
 
             m_eraseButton->setText( tr( "<strong>Erase disk</strong><br/>"
                                         "This will <font color=\"red\">delete</font> all data "
@@ -2352,10 +2425,6 @@ ChoicePage::updateActionDescriptionsTr()
                                      "What would you like to do?<br/>"
                                      "You will be able to review and confirm your choices "
                                      "before any change is made to the storage device." ) );
-
-        m_alongsideButton->setText( tr( "<strong>Install alongside</strong><br/>"
-                                        "The installer will shrink a partition to make room for %1." )
-                                        .arg( Calamares::Branding::instance()->shortVersionedName() ) );
 
         m_eraseButton->setText( tr( "<strong>Erase disk</strong><br/>"
                                     "This will <font color=\"red\">delete</font> all data "

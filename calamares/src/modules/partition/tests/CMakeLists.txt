@@ -25,6 +25,7 @@ calamares_add_test(
     SOURCES
         PartitionJobTests.cpp
         ${PartitionModule_SOURCE_DIR}/core/KPMHelpers.cpp
+        ${PartitionModule_SOURCE_DIR}/core/PartedBackend.cpp
         ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
         ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
         ${PartitionModule_SOURCE_DIR}/core/PartitionInfo.cpp
@@ -44,6 +45,7 @@ calamares_add_test(
     SOURCES
         ${PartitionModule_SOURCE_DIR}/jobs/ClearMountsJob.cpp
         ${PartitionModule_SOURCE_DIR}/core/RaidProbe.cpp
+        ${PartitionModule_SOURCE_DIR}/core/PartedBackend.cpp
         ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
         ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
         ClearMountsJobTests.cpp
@@ -57,6 +59,7 @@ calamares_add_test(
         CreateLayoutsTests.cpp
         ${PartitionModule_basic_SRC}
         ${PartitionModule_SOURCE_DIR}/core/KPMHelpers.cpp
+        ${PartitionModule_SOURCE_DIR}/core/PartedBackend.cpp
         ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
         ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
         ${PartitionModule_SOURCE_DIR}/core/PartitionLayout.cpp
@@ -115,8 +118,24 @@ calamares_add_test(
     storageexecutionguardtest
     SOURCES
         StorageExecutionGuardTests.cpp
+        ${PartitionModule_SOURCE_DIR}/core/PartedBackend.cpp
         ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
         ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
+    LIBRARIES calamares::kpmcore
+    DEFINITIONS ${_partition_defs}
+)
+
+calamares_add_test(
+    partedbackendtest
+    SOURCES
+        PartedBackendTests.cpp
+        ${PartitionModule_SOURCE_DIR}/core/PartedBackend.cpp
+        ${PartitionModule_SOURCE_DIR}/core/StorageExecutionGuard.cpp
+        ${PartitionModule_SOURCE_DIR}/core/DeviceIdentity.cpp
+        ${PartitionModule_SOURCE_DIR}/core/KPMHelpers.cpp
+        ${PartitionModule_SOURCE_DIR}/core/PartitionInfo.cpp
+        ${PartitionModule_SOURCE_DIR}/jobs/PartitionJob.cpp
+        ${PartitionModule_SOURCE_DIR}/jobs/ResizePartitionJob.cpp
     LIBRARIES calamares::kpmcore
     DEFINITIONS ${_partition_defs}
 )

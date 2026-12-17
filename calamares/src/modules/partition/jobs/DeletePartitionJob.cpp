@@ -11,6 +11,9 @@
 
 #include "DeletePartitionJob.h"
 
+#include "core/PartedBackend.h"
+#include "core/PartitionTool.h"
+
 #include "core/KPMHelpers.h"
 #include "core/StorageExecutionGuard.h"
 
@@ -119,6 +122,11 @@ DeletePartitionJob::prettyStatusMessage() const
 Calamares::JobResult
 DeletePartitionJob::exec()
 {
+    if ( PartitionTool::isPartedSelected() )
+    {
+        return PartedBackend::deletePartition( m_device, m_partition );
+    }
+
     // The current implementation of remove() for zfs in kpmcore trys to destroy the zpool by label
     // This isn't what we want here so we delete the partition instead.
     if ( isZfs( m_partition ) )

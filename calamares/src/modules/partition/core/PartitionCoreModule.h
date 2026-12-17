@@ -205,6 +205,8 @@ public:
      * @return a list of jobs.
      */
     Calamares::JobList jobs( const Config* ) const;
+    bool hasPendingResizeJobs() const;
+    bool hasPendingResizeJobs( const Partition* partition ) const;
 
     bool hasRootMountPoint() const;
 
@@ -263,6 +265,7 @@ public:
 Q_SIGNALS:
     void hasRootMountPointChanged( bool value );
     void isDirtyChanged( bool value );
+    void pendingResizeJobsChanged( bool value );
     void reverted();
     void deviceReverted( Device* device );
 
@@ -287,6 +290,7 @@ private:
     BootLoaderModel* m_bootLoaderModel;
     bool m_hasRootMountPoint = false;
     bool m_isDirty = false;
+    bool m_hadPendingResizeJobs = false;
     bool m_enableOsProber = true;
     QString m_bootLoaderInstallPath;
     PartitionLayout m_partLayout;

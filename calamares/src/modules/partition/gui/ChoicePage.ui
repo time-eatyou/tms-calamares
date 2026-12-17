@@ -33,6 +33,29 @@ SPDX-License-Identifier: GPL-3.0-or-later
        </property>
       </widget>
      </item>
+     <item>
+      <spacer name="m_drivesSpacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeType">
+        <enum>QSizePolicy::Expanding</enum>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QLabel" name="m_partitionToolLabel">
+       <property name="text">
+        <string>Partition tool:</string>
+       </property>
+       <property name="buddy">
+        <cstring>m_partitionToolCombo</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="m_partitionToolCombo"/>
+     </item>
     </layout>
    </item>
    <item>

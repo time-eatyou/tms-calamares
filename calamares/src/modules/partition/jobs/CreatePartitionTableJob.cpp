@@ -11,6 +11,9 @@
 
 #include "CreatePartitionTableJob.h"
 
+#include "core/PartedBackend.h"
+#include "core/PartitionTool.h"
+
 #include "partition/PartitionIterator.h"
 #include "core/PartitionTablePolicy.h"
 #include "GlobalStorage.h"
@@ -144,6 +147,11 @@ CreatePartitionTableJob::exec()
 
         auto mountResult = Calamares::System::runCommand( { "mount" }, std::chrono::seconds( 30 ) );
         cDebug() << Logger::SubEntry << "mount output:\n" << Logger::NoQuote << mountResult.getOutput();
+    }
+
+    if ( PartitionTool::isPartedSelected() )
+    {
+        return PartedBackend::createPartitionTable( m_device, m_type );
     }
 
     return KPMHelpers::execute(

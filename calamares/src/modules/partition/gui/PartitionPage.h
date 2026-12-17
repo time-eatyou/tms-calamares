@@ -33,8 +33,9 @@ class PartitionPage : public QWidget
 {
     Q_OBJECT
 public:
-    explicit PartitionPage( PartitionCoreModule* core, const Config & config, QWidget* parent = nullptr );
+    explicit PartitionPage( PartitionCoreModule* core, Config* config, QWidget* parent = nullptr );
     ~PartitionPage() override;
+    void warnPendingResizeJobs();
 
     void onRevertClicked();
 
@@ -56,6 +57,7 @@ private Q_SLOTS:
 private:
     QScopedPointer< Ui_PartitionPage > m_ui;
     PartitionCoreModule* m_core;
+    Config* m_config;
     void updateButtons();
     void onNewPartitionTableClicked();
     void onDismantleRaidClicked();

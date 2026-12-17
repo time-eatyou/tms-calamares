@@ -61,7 +61,8 @@ EditExistingPartitionDialog::EditExistingPartitionDialog( PartitionCoreModule* c
                                                           Device* device,
                                                           Partition* partition,
                                                           const QStringList& usedMountPoints,
-                                                          QWidget* parentWidget )
+                                                          QWidget* parentWidget,
+                                                          bool allowResize )
     : QDialog( parentWidget )
     , m_ui( new Ui_EditExistingPartitionDialog )
     , m_core( core )
@@ -69,6 +70,7 @@ EditExistingPartitionDialog::EditExistingPartitionDialog( PartitionCoreModule* c
     , m_partition( partition )
     , m_partitionSizeController( new PartitionSizeController( this ) )
     , m_usedMountPoints( usedMountPoints )
+    , m_allowResize( allowResize )
 {
     m_ui->setupUi( this );
     m_ui->encryptWidget->hide();
@@ -93,6 +95,12 @@ EditExistingPartitionDialog::EditExistingPartitionDialog( PartitionCoreModule* c
     m_ui->fileSystemLabelEdit->setText( PartitionInfo::label( m_partition ) );
     m_ui->fileSystemLabel->setEnabled( true );
 
+    m_ui->resizeUnavailableLabel->setVisible( !m_allowResize );
+    if ( !m_allowResize )
+    {
+        m_ui->partResizerWidget->setEnabled( false );
+        m_ui->sizeSpinBox->setEnabled( false );
+    }
     replacePartResizerWidget();
 
     connect( m_ui->formatRadioButton,
@@ -181,7 +189,8 @@ EditExistingPartitionDialog::applyChanges( PartitionCoreModule* core )
 
     qint64 newFirstSector = m_partitionSizeController->firstSector();
     qint64 newLastSector = m_partitionSizeController->lastSector();
-    bool partResizedMoved = newFirstSector != m_partition->firstSector() || newLastSector != m_partition->lastSector();
+    const bool partResizedMoved = m_allowResize
+        && ( newFirstSector != m_partition->firstSector() || newLastSector != m_partition->lastSector() );
 
     FileSystem::Type fsType = FileSystem::Unknown;
     if ( m_ui->formatRadioButton->isChecked() )
@@ -312,11 +321,16 @@ EditExistingPartitionDialog::replacePartResizerWidget()
      */
     PartResizerWidget* widget = new PartResizerWidget( this );
 
-    layout()->replaceWidget( m_ui->partResizerWidget, widget );
+    delete layout()->replaceWidget( m_ui->partResizerWidget, widget );
     delete m_ui->partResizerWidget;
     m_ui->partResizerWidget = widget;
 
     m_partitionSizeController->setPartResizerWidget( widget, m_ui->formatRadioButton->isChecked() );
+    if ( !m_allowResize )
+    {
+        widget->setEnabled( false );
+        m_ui->sizeSpinBox->setEnabled( false );
+    }
 }
 
 void

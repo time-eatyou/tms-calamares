@@ -34,6 +34,7 @@ public:
 private Q_SLOTS:
     void initTestCase();
     void testEmptyConfig();
+    void testPartitionTool();
     void testAutomaticBootloaderTargetConfig();
     void testLegacySize();
     void testAll();
@@ -54,6 +55,13 @@ ConfigTests::initTestCase()
     Calamares::System* system = Calamares::System::instance();
     QVERIFY( system );
     QVERIFY( system->doChroot() );
+
+    if ( !Calamares::JobQueue::instance() )
+    {
+        Config standalone( nullptr );
+        standalone.setConfigurationMap( { { "partitionTool", "parted" } } );
+        QCOMPARE( standalone.partitionTool(), Config::PartitionTool::Parted );
+    }
 
     // Ensure we have a system-wide GlobalStorage with /tmp as root
     if ( !Calamares::JobQueue::instance() )
@@ -85,6 +93,44 @@ ConfigTests::testEmptyConfig()
     QVERIFY( firmware == "efi" || firmware == "bios" );
 
     QCOMPARE( gs->value( "efiSystemPartition" ).toString(), "/boot/efi" );  // Default
+}
+
+void
+ConfigTests::testPartitionTool()
+{
+    Config config( nullptr );
+    using Tool = Config::PartitionTool;
+    auto* storage = Calamares::JobQueue::instanceGlobalStorage();
+
+    QCOMPARE( config.partitionTool(), Tool::Sfdisk );
+    QVERIFY( config.showPartitionToolSelector() );
+    config.setConfigurationMap( {} );
+    QCOMPARE( storage->value( "partitionTool" ).toString(), "sfdisk" );
+
+    config.setConfigurationMap( { { "partitionTool", "parted" }, { "showPartitionToolSelector", false } } );
+    QCOMPARE( config.partitionTool(), Tool::Parted );
+    QVERIFY( !config.showPartitionToolSelector() );
+    QCOMPARE( storage->value( "partitionTool" ).toString(), "parted" );
+
+    config.setConfigurationMap( { { "partitionTool", "invalid" } } );
+    QCOMPARE( config.partitionTool(), Tool::Sfdisk );
+    QVERIFY( config.showPartitionToolSelector() );
+    QCOMPARE( storage->value( "partitionTool" ).toString(), "sfdisk" );
+
+    config.setConfigurationMap( { { "partitionTool", "PARTED" } } );
+    QCOMPARE( config.partitionTool(), Tool::Parted );
+    QCOMPARE( storage->value( "partitionTool" ).toString(), "parted" );
+
+    QSignalSpy changed( &config, &Config::partitionToolChanged );
+    connect( &config, &Config::partitionToolChanged, this, [ storage ]( Tool tool )
+    {
+        QCOMPARE( storage->value( "partitionTool" ).toString(), Config::partitionToolNames().find( tool ) );
+    } );
+    config.setPartitionTool( Tool::Sfdisk );
+    QCOMPARE( changed.size(), 1 );
+    QCOMPARE( changed.first().first().value< Tool >(), Tool::Sfdisk );
+    config.setPartitionTool( Tool::Sfdisk );
+    QCOMPARE( changed.size(), 1 );
 }
 
 void

@@ -11,6 +11,9 @@
 
 #include "CreatePartitionJob.h"
 
+#include "core/PartedBackend.h"
+#include "core/PartitionTool.h"
+
 #include "core/KPMHelpers.h"
 #include "core/PartitionInfo.h"
 #include "core/StorageExecutionGuard.h"
@@ -361,6 +364,11 @@ private:
 Calamares::JobResult
 CreatePartitionJob::exec()
 {
+    if ( PartitionTool::isPartedSelected() )
+    {
+        return PartedBackend::createPartition( m_device, m_partition );
+    }
+
     // kpmcore doesn't currently handle this case properly so for now, we manually create the partion
     // The zfs module can later deal with creating a zpool in the partition
     if ( m_partition->fileSystem().type() == FileSystem::Type::Zfs )

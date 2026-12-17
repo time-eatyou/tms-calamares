@@ -56,21 +56,50 @@
 #include <QItemSelectionModel>
 #include <QMessageBox>
 #include <QPointer>
+#include <QSignalBlocker>
 #include <QtConcurrent/QtConcurrent>
 
-PartitionPage::PartitionPage( PartitionCoreModule* core, const Config & config, QWidget* parent )
+PartitionPage::PartitionPage( PartitionCoreModule* core, Config* config, QWidget* parent )
     : QWidget( parent )
     , m_ui( new Ui_PartitionPage )
     , m_core( core )
+    , m_config( config )
     , m_lastSelectedBootLoaderIndex( -1 )
     , m_isEfi( PartUtils::isEfiSystem() )
 {
-    if ( config.installChoice() != Config::InstallChoice::Manual )
+    if ( m_config->installChoice() != Config::InstallChoice::Manual )
     {
         cWarning() << "Manual partitioning page created without user choosing manual-partitioning.";
     }
 
     m_ui->setupUi( this );
+    auto* toolCombo = m_ui->partitionToolCombo;
+    for ( const auto tool : { Config::PartitionTool::Sfdisk, Config::PartitionTool::Parted } )
+    {
+        toolCombo->addItem( QString(), QVariant::fromValue( tool ) );
+    }
+    m_ui->partitionToolLabel->setVisible( m_config->showPartitionToolSelector() );
+    toolCombo->setVisible( m_config->showPartitionToolSelector() );
+    toolCombo->setCurrentIndex( toolCombo->findData( QVariant::fromValue( m_config->partitionTool() ) ) );
+    connect( toolCombo, &QComboBox::currentIndexChanged, this, [ this, toolCombo ]( int index )
+    {
+        if ( index >= 0 )
+        {
+            m_config->setPartitionTool( toolCombo->itemData( index ).value< Config::PartitionTool >() );
+        }
+    } );
+    connect( m_config, &Config::partitionToolChanged, this, [ this, toolCombo ]( Config::PartitionTool tool )
+    {
+        {
+            const QSignalBlocker blocker( toolCombo );
+            toolCombo->setCurrentIndex( toolCombo->findData( QVariant::fromValue( tool ) ) );
+        }
+        if ( isVisible() && tool == Config::PartitionTool::Parted && m_core->hasPendingResizeJobs() )
+        {
+            warnPendingResizeJobs();
+        }
+    } );
+
     m_ui->partitionLabelsView->setVisible(
         Calamares::JobQueue::instance()->globalStorage()->value( "alwaysShowPartitionLabels" ).toBool() );
     m_ui->deviceComboBox->setModel( m_core->deviceModel() );
@@ -82,7 +111,7 @@ PartitionPage::PartitionPage( PartitionCoreModule* core, const Config & config, 
         ? PartitionBarsView::DrawNestedPartitions
         : PartitionBarsView::NoNestedPartitions;
     m_ui->partitionBarsView->setNestedPartitionsMode( mode );
-    m_ui->lvmButtonPanel->setVisible( config.isLVMEnabled() );
+    m_ui->lvmButtonPanel->setVisible( m_config->isLVMEnabled() );
 
     updateButtons();
     updateBootLoaderInstallPath();
@@ -129,11 +158,28 @@ PartitionPage::PartitionPage( PartitionCoreModule* core, const Config & config, 
 
     CALAMARES_RETRANSLATE(
         m_ui->retranslateUi( this );
+        for ( int index = 0; index < toolCombo->count(); ++index )
+        {
+            const auto tool = toolCombo->itemData( index ).value< Config::PartitionTool >();
+            toolCombo->setItemText( index, Config::partitionToolDisplayName( tool ) );
+        }
+        const auto tooltip = Config::partitionToolTooltip();
+        m_ui->partitionToolLabel->setToolTip( tooltip );
+        toolCombo->setToolTip( tooltip );
         m_core->bootLoaderModel()->update(); // Need to re-translate entries in the combo-box
     );
 }
 
 PartitionPage::~PartitionPage() {}
+
+void
+PartitionPage::warnPendingResizeJobs()
+{
+    QMessageBox::warning( this,
+                          tr( "Partition resize is unavailable" ),
+                          tr( "Your plan includes resizing existing partitions, which is unavailable in parted mode. "
+                              "Revert all changes or switch to sfdisk." ) );
+}
 
 void
 PartitionPage::updateButtons()
@@ -581,6 +627,11 @@ PartitionPage::onDeleteClicked()
     Partition* partition = model->partitionForIndex( index );
     Q_ASSERT( partition );
 
+    if ( m_config->partitionTool() == Config::PartitionTool::Parted && m_core->hasPendingResizeJobs( partition ) )
+    {
+        warnPendingResizeJobs();
+        return;
+    }
     m_core->deletePartition( model->device(), partition );
 }
 
@@ -659,11 +710,20 @@ PartitionPage::updatePartitionToCreate( Device* device, Partition* partition )
 void
 PartitionPage::editExistingPartition( Device* device, Partition* partition )
 {
+    // Editing drops the previous jobs for this partition. Keep pending resize
+    // jobs visible until the user can apply or revert their planned geometry.
+    if ( m_config->partitionTool() == Config::PartitionTool::Parted && m_core->hasPendingResizeJobs( partition ) )
+    {
+        warnPendingResizeJobs();
+        return;
+    }
+
     QStringList mountPoints = getCurrentUsedMountpoints();
     mountPoints.removeOne( PartitionInfo::mountPoint( partition ) );
 
     QPointer< EditExistingPartitionDialog > dlg
-        = new EditExistingPartitionDialog( m_core, device, partition, mountPoints, this );
+        = new EditExistingPartitionDialog( m_core, device, partition, mountPoints, this,
+                                           m_config->partitionTool() != Config::PartitionTool::Parted );
     if ( dlg->exec() == QDialog::Accepted )
     {
         dlg->applyChanges( m_core );

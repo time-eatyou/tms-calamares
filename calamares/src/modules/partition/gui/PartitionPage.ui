@@ -47,6 +47,19 @@ SPDX-License-Identifier: GPL-3.0-or-later
       </spacer>
      </item>
      <item>
+      <widget class="QLabel" name="partitionToolLabel">
+       <property name="text">
+        <string>Partition tool:</string>
+       </property>
+       <property name="buddy">
+        <cstring>partitionToolCombo</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="partitionToolCombo"/>
+     </item>
+     <item>
       <widget class="QPushButton" name="revertButton">
        <property name="enabled">
         <bool>false</bool>

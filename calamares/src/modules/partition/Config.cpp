@@ -24,6 +24,44 @@ Config::Config( QObject* parent )
 {
 }
 
+const NamedEnumTable< Config::PartitionTool >&
+Config::partitionToolNames()
+{
+    static const NamedEnumTable< PartitionTool > names {
+        { QStringLiteral( "sfdisk" ), PartitionTool::Sfdisk },
+        { QStringLiteral( "parted" ), PartitionTool::Parted },
+    };
+    return names;
+}
+
+QString
+Config::partitionToolDisplayName( PartitionTool tool )
+{
+    return tool == PartitionTool::Parted ? tr( "parted (compatibility mode)" ) : tr( "sfdisk (default)" );
+}
+
+QString
+Config::partitionToolTooltip()
+{
+    return tr( "Use parted if sfdisk cannot partition your disk. In parted mode, installing alongside an existing "
+               "system and resizing existing partitions are unavailable." );
+}
+
+void
+Config::setPartitionTool( PartitionTool tool )
+{
+    const bool changed = m_partitionTool != tool;
+    m_partitionTool = tool;
+    if ( auto* gs = Calamares::JobQueue::instanceGlobalStorage() )
+    {
+        gs->insert( "partitionTool", partitionToolNames().find( tool ) );
+    }
+    if ( changed )
+    {
+        Q_EMIT partitionToolChanged( tool );
+    }
+}
+
 const NamedEnumTable< Config::InstallChoice >&
 Config::installChoiceNames()
 {
@@ -358,7 +396,7 @@ fillGSConfigurationEFI( Calamares::GlobalStorage* gs, const QVariantMap& configu
 void
 Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
 {
-    Calamares::GlobalStorage* gs = Calamares::JobQueue::instance()->globalStorage();
+    auto* gs = Calamares::JobQueue::instanceGlobalStorage();
 
     // The defaultFileSystemType setting needs a bit more processing,
     // as we want to cover various cases (such as different cases)
@@ -386,7 +424,10 @@ Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
     }
     Q_ASSERT( fsType != FileSystem::Type::Unknown );
     m_defaultFsType = fsType;
-    gs->insert( "defaultFileSystemType", fsRealName );
+    if ( gs )
+    {
+        gs->insert( "defaultFileSystemType", fsRealName );
+    }
 
     // TODO: canonicalize the names? How is translation supposed to work?
     m_eraseFsTypes = Calamares::getStringList( configurationMap, "availableFileSystemTypes" );
@@ -415,7 +456,10 @@ Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
         luksGeneration = Config::LuksGeneration::Luks1;
     }
     m_luksFileSystemType = luksGeneration;
-    gs->insert( "luksFileSystemType", luksGenerationNames().find( luksGeneration ) );
+    if ( gs )
+    {
+        gs->insert( "luksFileSystemType", luksGenerationNames().find( luksGeneration ) );
+    }
 
     Q_ASSERT( !m_eraseFsTypes.isEmpty() );
     Q_ASSERT( m_eraseFsTypes.contains( fsRealName ) );
@@ -428,6 +472,15 @@ Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
 void
 Config::setConfigurationMap( const QVariantMap& configurationMap )
 {
+    m_showPartitionToolSelector = Calamares::getBool( configurationMap, "showPartitionToolSelector", true );
+    bool validTool = false;
+    const auto tool = partitionToolNames().find( Calamares::getString( configurationMap, "partitionTool" ), validTool );
+    if ( !validTool )
+    {
+        cWarning() << "Partition-module setting *partitionTool* is missing or invalid. Defaulting to sfdisk.";
+    }
+    setPartitionTool( tool );
+
     // Settings that overlap with the Welcome module
     m_requiredStorageGiB = Calamares::getDouble( configurationMap, "requiredStorage", -1.0 );
     m_swapChoices = getSwapChoices( configurationMap );
@@ -468,10 +521,12 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
 
     m_essentialMounts= Calamares::getStringList( configurationMap, "essentialMounts" );
 
-    Calamares::GlobalStorage* gs = Calamares::JobQueue::instance()->globalStorage();
-    gs->insert( "armInstall", Calamares::getBool( configurationMap, "armInstall", false ) );
-    gs->insert( "recoveryPartitionMiB", configurationMap.value( "recoveryPartitionMiB" ) );
-    fillGSConfigurationEFI( gs, configurationMap );
+    if ( auto* gs = Calamares::JobQueue::instanceGlobalStorage() )
+    {
+        gs->insert( "armInstall", Calamares::getBool( configurationMap, "armInstall", false ) );
+        gs->insert( "recoveryPartitionMiB", configurationMap.value( "recoveryPartitionMiB" ) );
+        fillGSConfigurationEFI( gs, configurationMap );
+    }
     fillConfigurationFSTypes( configurationMap );
 }
 

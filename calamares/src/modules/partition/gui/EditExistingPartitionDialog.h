@@ -41,7 +41,8 @@ public:
                                  Device* device,
                                  Partition* partition,
                                  const QStringList& usedMountPoints,
-                                 QWidget* parentWidget = nullptr );
+                                 QWidget* parentWidget = nullptr,
+                                 bool allowResize = true );
     ~EditExistingPartitionDialog() override;
 
     void applyChanges( PartitionCoreModule* module );
@@ -56,6 +57,7 @@ private:
     Partition* m_partition;
     PartitionSizeController* m_partitionSizeController;
     QStringList m_usedMountPoints;
+    const bool m_allowResize;
 
     PartitionTable::Flags newFlags() const;
     void replacePartResizerWidget();
